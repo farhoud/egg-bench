@@ -40,7 +40,10 @@ def test_all_shipped_profiles_load_and_validate() -> None:
         assert reloaded.model == profile.model
 
     vanilla = load_profile("vanilla", root=root)
-    assert vanilla.launch_mode == "print"
+    assert vanilla.launch_mode == "rpc"
+    assert vanilla.user_input_policy == "auto"
+    assert vanilla.max_auto_continues == 5
+    assert "ask_user*" in vanilla.exclude_tools
     assert vanilla.subzero_yaml is None
 
     eggmind = load_profile("eggmind", root=root)

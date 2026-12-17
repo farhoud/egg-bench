@@ -69,6 +69,19 @@ def _add_profile_override_args(parser: argparse.ArgumentParser) -> None:
         help="Per-model subzero concurrency override(s), e.g. qoherent/qwen3.8-flash-next=2",
     )
     parser.add_argument(
+        "--user-input",
+        dest="user_input_policy",
+        choices=["auto", "cancel", "tty"],
+        default=None,
+        help="How to handle extension_ui_request / agent questions: auto (default), cancel, or tty",
+    )
+    parser.add_argument(
+        "--max-auto-continues",
+        type=int,
+        default=None,
+        help="Max symmetric auto-continues on transient errors or confirmation pauses (default: 5; 0 disables)",
+    )
+    parser.add_argument(
         "--runs-dir",
         type=Path,
         default=None,
@@ -117,6 +130,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         model=args.model,
         thinking=args.thinking,
         timeout_sec=args.timeout,
+        user_input_policy=args.user_input_policy,
+        max_auto_continues=args.max_auto_continues,
     )
     if args.timeout is not None:
         task = copy.deepcopy(task)
@@ -168,6 +183,8 @@ def _cmd_ab(args: argparse.Namespace) -> int:
             model=args.model,
             thinking=args.thinking,
             timeout_sec=args.timeout,
+            user_input_policy=args.user_input_policy,
+            max_auto_continues=args.max_auto_continues,
         )
         profiles.append(p)
 

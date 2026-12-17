@@ -27,12 +27,15 @@ from egg_bench.models import (
 )
 from egg_bench.reporting import load_run_result, render_ab_markdown, write_comparison_report
 from egg_bench.runner import (
+    AUTONOMOUS_DIRECTIVE_TEXT,
     apply_parallelism_overrides,
     build_pi_command,
     compose_prompt,
     execute_batch,
     execute_single_run,
+    handle_extension_ui_request,
     run_pi_headless,
+    should_auto_continue,
     write_subzero_config,
 )
 
@@ -203,6 +206,8 @@ def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> No
         "high",
         "--no-mcp",
         "--no-extensions",
+        "--exclude-tools",
+        "ask_user*",
         "--verbose",
         "-p",
         "--mode",
@@ -236,6 +241,8 @@ def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> No
         "/ext/a.mjs",
         "-e",
         "/ext/b.js",
+        "--exclude-tools",
+        "ask_user*",
         "--mode",
         "rpc",
     ]
@@ -248,8 +255,124 @@ def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> No
         run_dir=tmp_path,
         prompt="Implement tinydb.",
     )
-    assert compose_prompt(rpc_profile, task, prepared) == "Use egg-mind.\n\nImplement tinydb."
-    assert compose_prompt(print_profile, task, prepared) == "Implement tinydb."
+    assert compose_prompt(rpc_profile, task, prepared) == (
+        f"Use egg-mind.\n\nImplement tinydb.\n\n{AUTONOMOUS_DIRECTIVE_TEXT}"
+    )
+    assert compose_prompt(print_profile, task, prepared) == (
+        f"Implement tinydb.\n\n{AUTONOMOUS_DIRECTIVE_TEXT}"
+    )
+    tty_profile = apply_parallelism_overrides(print_profile, user_input_policy="tty")
+    assert compose_prompt(tty_profile, task, prepared) == "Implement tinydb."
+
+
+def test_extension_ui_request_policies_and_auto_continue_rules() -> None:
+    # Auto policy picks (Recommended) option on select, confirms confirm, answers input/editor, ignores notify
+    sel_ev = {
+        "type": "extension_ui_request",
+        "id": "req-1",
+        "method": "select",
+        "title": "Pick mode",
+        "options": ["Option A", "(Recommended) Option B"],
+    }
+    assert handle_extension_ui_request(sel_ev, policy="auto") == {
+        "type": "extension_ui_response",
+        "id": "req-1",
+        "value": "(Recommended) Option B",
+    }
+    assert handle_extension_ui_request(sel_ev, policy="cancel") == {
+        "type": "extension_ui_response",
+        "id": "req-1",
+        "cancelled": True,
+    }
+    assert handle_extension_ui_request(sel_ev, policy="tty", tty_input_fn=lambda _: "Option A") == {
+        "type": "extension_ui_response",
+        "id": "req-1",
+        "value": "Option A",
+    }
+
+    conf_ev = {"type": "extension_ui_request", "id": "req-2", "method": "confirm", "title": "Proceed?", "message": "ok"}
+    assert handle_extension_ui_request(conf_ev, policy="auto") == {
+        "type": "extension_ui_response",
+        "id": "req-2",
+        "confirmed": True,
+    }
+    assert handle_extension_ui_request(conf_ev, policy="tty", tty_input_fn=lambda _: "n") == {
+        "type": "extension_ui_response",
+        "id": "req-2",
+        "confirmed": False,
+    }
+
+    inp_ev = {"type": "extension_ui_request", "id": "req-3", "method": "input", "title": "Enter guidance"}
+    resp_inp = handle_extension_ui_request(inp_ev, policy="auto")
+    assert resp_inp is not None and resp_inp["id"] == "req-3" and "autonomously" in str(resp_inp["value"])
+
+    # Fire-and-forget notify/setStatus must return None
+    assert handle_extension_ui_request({"type": "extension_ui_request", "id": "n1", "method": "notify", "message": "hi"}) is None
+    assert handle_extension_ui_request({"type": "extension_ui_request", "id": "s1", "method": "setStatus", "statusKey": "k"}) is None
+
+    # Auto-continue triggers symmetrically on transient errors & confirmation questions, never on clean finish
+    cont, reason, _ = should_auto_continue("error", "partial", "auto", used=0, max_continues=3)
+    assert cont is True and reason == "transient_error"
+    cont, reason, _ = should_auto_continue("stop", "Finished Phase 1. Would you like me to proceed?", "auto", used=1, max_continues=3)
+    assert cont is True and reason == "user_question_pause"
+    cont, _, _ = should_auto_continue("stop", "All 180 tests pass and mypy has 0 errors.", "auto", used=0, max_continues=3)
+    assert cont is False
+    cont, _, _ = should_auto_continue("error", "", "cancel", used=0, max_continues=3)
+    assert cont is False
+    cont, _, _ = should_auto_continue("error", "", "auto", used=3, max_continues=3)
+    assert cont is False
+
+
+def test_run_pi_headless_rpc_handles_ui_requests_and_auto_continues(tmp_path: Path) -> None:
+    script = tmp_path / "fake_pi_interactive_rpc.py"
+    transcript_file = tmp_path / "stdin_transcript.jsonl"
+    script.write_text(
+        "import json, sys\n"
+        f"out = {str(transcript_file)!r}\n"
+        "def read_msg():\n"
+        "    line = sys.stdin.readline()\n"
+        "    with open(out, 'a', encoding='utf-8') as f:\n"
+        "        f.write(line)\n"
+        "    return json.loads(line)\n"
+        "# 1. Initial prompt\n"
+        "m1 = read_msg()\n"
+        "assert m1['type'] == 'prompt'\n"
+        "# 2. Emit interactive select UI request and wait for extension_ui_response\n"
+        "print(json.dumps({'type': 'extension_ui_request', 'id': 'ui-1', 'method': 'select', 'title': 'Choose', 'options': ['A', '(Recommended) B']}), flush=True)\n"
+        "ui_resp = read_msg()\n"
+        "assert ui_resp == {'type': 'extension_ui_response', 'id': 'ui-1', 'value': '(Recommended) B'}\n"
+        "# 3. Simulate transient error on Turn 1 -> expect auto-continue\n"
+        "print(json.dumps({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'error', 'content': [{'type': 'text', 'text': 'ENETUNREACH'}]}]}), flush=True)\n"
+        "m2 = read_msg()\n"
+        "assert m2['type'] == 'prompt' and 'transient' in m2['message'].lower()\n"
+        "# 4. Simulate premature confirmation question on Turn 2 -> expect auto-continue\n"
+        "print(json.dumps({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'Should I proceed with module 2?'}]}]}), flush=True)\n"
+        "m3 = read_msg()\n"
+        "assert m3['type'] == 'prompt' and 'autonomously' in m3['message'].lower()\n"
+        "# 5. Final clean completion -> runner closes stdin\n"
+        "print(json.dumps({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'Done. All tests pass.'}]}]}), flush=True)\n"
+        "sys.stdin.read()\n",
+        encoding="utf-8",
+    )
+    stats: dict[str, object] = {}
+    rc, timed_out, wall = run_pi_headless(
+        cmd=[sys.executable, str(script)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=10,
+        launch_mode="rpc",
+        prompt="Start task",
+        log_path=tmp_path / "pi.log",
+        user_input_policy="auto",
+        max_auto_continues=3,
+        stats_out=stats,
+    )
+    assert rc == 0
+    assert timed_out is False
+    assert wall < 5.0
+    assert stats["ui_requests_handled"] == 1
+    assert stats["auto_continues_used"] == 2
+    assert stats["auto_continue_reasons"] == ["transient_error", "user_question_pause"]
 
 
 def test_run_pi_headless_rpc_mode_sends_prompt_and_exits_on_agent_end(tmp_path: Path) -> None:

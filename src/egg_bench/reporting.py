@@ -251,4 +251,6 @@ def load_run_result(run_dir_or_json: Path) -> RunResult:
         telemetry=_telemetry_from_dict(raw.get("telemetry")),
         command=[str(c) for c in (raw.get("command") or [])],
         notes=[str(n) for n in (raw.get("notes") or [])],
+        ui_requests_handled=int(raw.get("ui_requests_handled", 0)),
+        auto_continues_used=int(raw.get("auto_continues_used", 0)),
     )

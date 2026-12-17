@@ -12,6 +12,7 @@ from egg_bench.models import AgentProfile, TaskSpec
 
 VALID_SUITES = {"commit0", "terminal_bench", "mle_bench"}
 VALID_LAUNCH_MODES = {"print", "rpc"}
+VALID_USER_INPUT_POLICIES = {"auto", "cancel", "tty"}
 
 
 def repo_root() -> Path:
@@ -70,6 +71,24 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
     env = {str(k): _expand_str(str(v)) for k, v in (doc.get("env") or {}).items()}
     extra_pi_args = [str(a) for a in (doc.get("extra_pi_args") or [])]
 
+    user_input_policy = str(doc.get("user_input_policy", "auto")).strip().lower()
+    if user_input_policy not in VALID_USER_INPUT_POLICIES:
+        raise ValueError(
+            f"Invalid user_input_policy '{user_input_policy}' in {candidate}; "
+            f"expected one of {sorted(VALID_USER_INPUT_POLICIES)}"
+        )
+
+    max_auto_continues = int(doc.get("max_auto_continues", 5))
+    if max_auto_continues < 0:
+        raise ValueError(f"max_auto_continues must be >= 0 in {candidate}")
+
+    if "exclude_tools" in doc:
+        exclude_tools = [str(t).strip() for t in (doc.get("exclude_tools") or []) if str(t).strip()]
+    else:
+        exclude_tools = ["ask_user*"]
+
+    autonomous_directive = bool(doc.get("autonomous_directive", True))
+
     return AgentProfile(
         name=name,
         description=str(doc.get("description", "")).strip(),
@@ -84,6 +103,10 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
         env=env,
         model_parallel=model_parallel,
         worker_parallel=worker_parallel,
+        user_input_policy=user_input_policy,
+        max_auto_continues=max_auto_continues,
+        exclude_tools=exclude_tools,
+        autonomous_directive=autonomous_directive,
         subzero_yaml=doc.get("subzero_yaml"),
         prompt_prefix=str(doc.get("prompt_prefix", "")).strip(),
         source_path=str(candidate.resolve()),

@@ -39,6 +39,7 @@ uv run egg-bench report runs/<run_id_a> runs/<run_id_b>
 - **Zero-contamination isolation:** Every run gets a fresh isolated workspace (or Docker container) and dedicated `--session-dir`.
 - **Anti-cheat verification:** Commit0 strips upstream `.git` remotes/history and verifies `tests/` is untouched; Terminal-Bench mounts `tests/` *only* during post-run grading; MLE-bench keeps `private/test_labels.csv` strictly outside the agent workspace.
 - **Hard process-group timeouts:** Every Pi run executes in its own POSIX process group and kills the entire tree (`SIGTERM` → `SIGKILL`) on timeout so runaway workers cannot hang indefinitely.
+- **Unattended user-input handling (`--user-input auto|cancel|tty`, `--max-auto-continues N`):** Excludes `ask_user*` tools, auto-responds to Pi RPC `extension_ui_request` prompts (`select`/`confirm`/`input`/`editor`) with zero deadlocks, and symmetrically recovers from transient API errors or premature confirmation questions while recording `ui_requests_handled` and `auto_continues_used` in `result.json`.
 - **Honest full token accounting:** Telemetry automatically sums the main Pi session **plus** all `.agents/subzero/sessions/*.jsonl` worker sessions (`input`, `cacheRead`, `output`, `totalTokens`, wall/active time, compactions, tool errors, and `egg-mind` state).
 
 ## Layout

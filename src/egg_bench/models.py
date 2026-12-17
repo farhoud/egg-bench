@@ -24,6 +24,11 @@ class AgentProfile:
     model_parallel: dict[str, int] = field(default_factory=dict)
     # Optional convenience cap applied to the profile's model (and any models in subzero_yaml)
     worker_parallel: int | None = None
+    # Non-interactive user-input handling: "auto" | "cancel" | "tty"
+    user_input_policy: str = "auto"
+    max_auto_continues: int = 5
+    exclude_tools: list[str] = field(default_factory=lambda: ["ask_user*"])
+    autonomous_directive: bool = True
     subzero_yaml: dict[str, Any] | None = None
     prompt_prefix: str = ""
     source_path: str | None = None
@@ -143,6 +148,8 @@ class RunResult:
     telemetry: TelemetrySummary
     command: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    ui_requests_handled: int = 0
+    auto_continues_used: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

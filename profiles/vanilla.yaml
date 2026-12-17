@@ -2,10 +2,14 @@ name: vanilla
 description: Baseline single-agent Pi without egg-mind or subzero extensions
 model: qoherent/big-long-context
 thinking: high
-launch_mode: print
+launch_mode: rpc
 no_extensions: false
 no_mcp: true
 extensions: []
+exclude_tools:
+  - ask_user*
+user_input_policy: auto
+max_auto_continues: 5
 timeout_sec: 14400
 extra_pi_args: []
 env: {}

@@ -25,6 +25,24 @@ from egg_bench.telemetry import collect_telemetry
 
 _RUN_DIR_LOCK = threading.Lock()
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_VALID_USER_INPUT_POLICIES = {"auto", "cancel", "tty"}
+_INTERACTIVE_UI_METHODS = {"select", "confirm", "input", "editor"}
+
+AUTONOMOUS_DIRECTIVE_TEXT = (
+    "[Benchmark Mode] This is an unattended automated benchmark run. "
+    "Do not ask the user questions or pause for confirmation — make sound engineering "
+    "decisions autonomously and keep working until all requirements and verification checks pass."
+)
+
+_QUESTION_PAUSE_PATTERNS = (
+    re.compile(r"\bwould you like me to\b", re.IGNORECASE),
+    re.compile(r"\bshould i (?:proceed|continue|go ahead|implement|fix|run)\b", re.IGNORECASE),
+    re.compile(r"\bplease confirm\b", re.IGNORECASE),
+    re.compile(r"\blet me know (?:if|how|which|whether)\b", re.IGNORECASE),
+    re.compile(r"\bwaiting for your (?:input|confirmation|approval|response)\b", re.IGNORECASE),
+    re.compile(r"\bdo you want me to\b", re.IGNORECASE),
+    re.compile(r"\bwhich (?:option|approach|one) (?:do you|would you|should)\b", re.IGNORECASE),
+)
 
 
 def apply_parallelism_overrides(
@@ -34,6 +52,9 @@ def apply_parallelism_overrides(
     model: str | None = None,
     thinking: str | None = None,
     timeout_sec: int | None = None,
+    user_input_policy: str | None = None,
+    max_auto_continues: int | None = None,
+    exclude_tools: list[str] | None = None,
 ) -> AgentProfile:
     """Return a copy of `profile` with CLI overrides applied and validated."""
     if worker_parallel is not None:
@@ -46,6 +67,15 @@ def apply_parallelism_overrides(
     if timeout_sec is not None:
         if isinstance(timeout_sec, bool) or int(timeout_sec) < 1:
             raise ValueError(f"timeout_sec must be >= 1, got {timeout_sec!r}")
+    if user_input_policy is not None:
+        norm_policy = user_input_policy.strip().lower()
+        if norm_policy not in _VALID_USER_INPUT_POLICIES:
+            raise ValueError(
+                f"user_input_policy must be one of {sorted(_VALID_USER_INPUT_POLICIES)}, got {user_input_policy!r}"
+            )
+    if max_auto_continues is not None:
+        if isinstance(max_auto_continues, bool) or int(max_auto_continues) < 0:
+            raise ValueError(f"max_auto_continues must be >= 0, got {max_auto_continues!r}")
 
     updated = copy.deepcopy(profile)
     if model is not None and model.strip():
@@ -61,6 +91,12 @@ def apply_parallelism_overrides(
         for k, v in model_parallel_overrides.items():
             merged[str(k)] = int(v)
         updated.model_parallel = merged
+    if user_input_policy is not None:
+        updated.user_input_policy = user_input_policy.strip().lower()
+    if max_auto_continues is not None:
+        updated.max_auto_continues = int(max_auto_continues)
+    if exclude_tools is not None:
+        updated.exclude_tools = [str(t).strip() for t in exclude_tools if str(t).strip()]
     return updated
 
 
@@ -128,6 +164,10 @@ def build_pi_command(profile: AgentProfile, session_dir: Path, prompt: str) -> l
         cmd.append("--no-extensions")
     for ext in profile.extensions:
         cmd.extend(["-e", ext])
+    if profile.exclude_tools:
+        patterns = [t.strip() for t in profile.exclude_tools if t and t.strip()]
+        if patterns:
+            cmd.extend(["--exclude-tools", ",".join(patterns)])
     if profile.extra_pi_args:
         cmd.extend(profile.extra_pi_args)
 
@@ -142,12 +182,133 @@ def build_pi_command(profile: AgentProfile, session_dir: Path, prompt: str) -> l
 
 
 def compose_prompt(profile: AgentProfile, task: TaskSpec, prepared: PreparedWorkspace) -> str:
-    """Join profile prompt_prefix (if non-empty) and prepared task prompt."""
+    """Join profile prompt_prefix (if non-empty), prepared task prompt, and autonomous directive."""
+    parts: list[str] = []
     prefix = (profile.prompt_prefix or "").strip()
     body = (prepared.prompt or task.prompt or "").strip()
-    if prefix and body:
-        return f"{prefix}\n\n{body}"
-    return prefix or body
+    if prefix:
+        parts.append(prefix)
+    if body:
+        parts.append(body)
+    if profile.autonomous_directive and profile.user_input_policy != "tty":
+        parts.append(AUTONOMOUS_DIRECTIVE_TEXT)
+    return "\n\n".join(parts)
+
+
+def handle_extension_ui_request(
+    event: dict[str, object],
+    policy: str = "auto",
+    tty_input_fn: Callable[[str], str] | None = None,
+) -> dict[str, object] | None:
+    """Build a Pi RPC `extension_ui_response` for interactive UI requests (`select`/`confirm`/`input`/`editor`).
+
+    Returns `None` for non-interactive fire-and-forget UI events (`notify`, `setStatus`, etc.).
+    """
+    if event.get("type") != "extension_ui_request":
+        return None
+    method = str(event.get("method", "")).strip()
+    if method not in _INTERACTIVE_UI_METHODS:
+        return None
+    req_id = str(event.get("id", "")).strip()
+    if not req_id:
+        return None
+
+    norm_policy = (policy or "auto").strip().lower()
+    if norm_policy == "cancel":
+        return {"type": "extension_ui_response", "id": req_id, "cancelled": True}
+
+    if norm_policy == "tty":
+        reader = tty_input_fn or input
+        title = str(event.get("title") or event.get("message") or method)
+        try:
+            if method == "select":
+                options = [str(o) for o in (event.get("options") or [])]
+                prompt_text = f"[egg-bench UI select] {title} ({', '.join(options)}): "
+                ans = reader(prompt_text).strip()
+                if not ans:
+                    return {"type": "extension_ui_response", "id": req_id, "cancelled": True}
+                return {"type": "extension_ui_response", "id": req_id, "value": ans}
+            if method == "confirm":
+                ans = reader(f"[egg-bench UI confirm] {title} [y/N]: ").strip().lower()
+                return {"type": "extension_ui_response", "id": req_id, "confirmed": ans in {"y", "yes"}}
+            ans = reader(f"[egg-bench UI {method}] {title}: ").strip()
+            if not ans:
+                return {"type": "extension_ui_response", "id": req_id, "cancelled": True}
+            return {"type": "extension_ui_response", "id": req_id, "value": ans}
+        except (EOFError, OSError):
+            return {"type": "extension_ui_response", "id": req_id, "cancelled": True}
+
+    # Default: "auto" unattended benchmark policy
+    if method == "select":
+        options = [str(o) for o in (event.get("options") or [])]
+        if not options:
+            return {"type": "extension_ui_response", "id": req_id, "cancelled": True}
+        recommended = next((o for o in options if "(recommended)" in o.lower()), options[0])
+        return {"type": "extension_ui_response", "id": req_id, "value": recommended}
+    if method == "confirm":
+        return {"type": "extension_ui_response", "id": req_id, "confirmed": True}
+    return {
+        "type": "extension_ui_response",
+        "id": req_id,
+        "value": "Proceed autonomously using your best engineering judgment.",
+    }
+
+
+def _extract_text_from_message(msg: object) -> str:
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks = [
+            str(b.get("text", ""))
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        return "\n".join(c for c in chunks if c)
+    return ""
+
+
+def should_auto_continue(
+    stop_reason: str | None,
+    last_assistant_text: str,
+    policy: str,
+    used: int,
+    max_continues: int,
+) -> tuple[bool, str, str]:
+    """Decide whether an unattended RPC run should auto-continue after `agent_end`.
+
+    Symmetric across all profiles: triggers only on transient API/network errors or
+    explicit user-confirmation questions (never leaks test/grading hints).
+    """
+    if (policy or "auto").strip().lower() != "auto":
+        return False, "", ""
+    if max_continues <= 0 or used >= max_continues:
+        return False, "", ""
+
+    sr = (stop_reason or "").strip().lower()
+    if sr == "error":
+        return (
+            True,
+            "transient_error",
+            "A transient API or network error interrupted your previous turn. Resume autonomously from where you left off.",
+        )
+
+    text = (last_assistant_text or "").strip()
+    if not text:
+        return False, "", ""
+
+    tail = text[-600:]
+    last_nonempty_line = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+    if last_nonempty_line.endswith("?") or any(pat.search(tail) for pat in _QUESTION_PAUSE_PATTERNS):
+        return (
+            True,
+            "user_question_pause",
+            "Continue autonomously using your best engineering judgment until the task is complete and verified. Do not wait for user confirmation.",
+        )
+
+    return False, "", ""
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes], grace_sec: float = 5.0) -> None:
@@ -198,8 +359,17 @@ def run_pi_headless(
     launch_mode: str,
     prompt: str,
     log_path: Path,
+    *,
+    user_input_policy: str = "auto",
+    max_auto_continues: int = 5,
+    stats_out: dict[str, object] | None = None,
 ) -> tuple[int, bool, float]:
-    """Run Pi headlessly in its own POSIX process group with hard process-group timeout."""
+    """Run Pi headlessly in its own POSIX process group with hard process-group timeout.
+
+    In `rpc` mode, also intercepts `extension_ui_request` events according to
+    `user_input_policy` (`auto` | `cancel` | `tty`) and applies bounded, symmetric
+    `max_auto_continues` on transient errors or premature confirmation questions.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     mode = launch_mode.strip().lower()
     stdin_pipe = subprocess.PIPE if mode == "rpc" else subprocess.DEVNULL
@@ -208,6 +378,14 @@ def run_pi_headless(
     timed_out = False
     agent_end_event = threading.Event()
     stopped_after_agent_end = False
+    stdin_lock = threading.Lock()
+
+    ui_requests_handled = 0
+    ui_request_log: list[dict[str, object]] = []
+    auto_continues_used = 0
+    auto_continue_reasons: list[str] = []
+    last_stop_reason: str | None = None
+    last_assistant_text = ""
 
     with log_path.open("wb") as log_file:
         proc = subprocess.Popen(
@@ -220,21 +398,91 @@ def run_pi_headless(
             start_new_session=True,
         )
 
+        def _send_rpc(obj: dict[str, object]) -> bool:
+            if proc.stdin is None or proc.stdin.closed:
+                return False
+            data = (json.dumps(obj) + "\n").encode("utf-8")
+            with stdin_lock:
+                if proc.stdin.closed:
+                    return False
+                try:
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                    return True
+                except (BrokenPipeError, OSError):
+                    return False
+
         def _stream_output() -> None:
+            nonlocal ui_requests_handled, auto_continues_used, last_stop_reason, last_assistant_text
             assert proc.stdout is not None
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
                     log_file.write(raw_line)
                     log_file.flush()
-                    if mode == "rpc" and not agent_end_event.is_set():
-                        stripped = raw_line.strip()
-                        if stripped.startswith(b"{"):
-                            try:
-                                event = json.loads(stripped.decode("utf-8", errors="replace"))
-                            except json.JSONDecodeError:
-                                continue
-                            if isinstance(event, dict) and event.get("type") == "agent_end":
-                                agent_end_event.set()
+                    if mode != "rpc" or agent_end_event.is_set():
+                        continue
+                    stripped = raw_line.strip()
+                    if not stripped.startswith(b"{"):
+                        continue
+                    try:
+                        event = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+
+                    etype = event.get("type")
+                    if etype == "extension_ui_request":
+                        resp = handle_extension_ui_request(event, policy=user_input_policy)
+                        if resp is not None:
+                            if _send_rpc(resp):
+                                ui_requests_handled += 1
+                                ui_request_log.append(
+                                    {
+                                        "id": event.get("id"),
+                                        "method": event.get("method"),
+                                        "policy": user_input_policy,
+                                        "response": resp,
+                                    }
+                                )
+                    elif etype in {"message_end", "turn_end"}:
+                        msg = event.get("message")
+                        if isinstance(msg, dict) and msg.get("role") == "assistant":
+                            sr = msg.get("stopReason")
+                            if sr is not None:
+                                last_stop_reason = str(sr)
+                            txt = _extract_text_from_message(msg)
+                            if txt:
+                                last_assistant_text = txt
+                    elif etype == "agent_end":
+                        # Also inspect messages array embedded in `agent_end`, if provided
+                        msgs = event.get("messages")
+                        if isinstance(msgs, list):
+                            for m in reversed(msgs):
+                                if isinstance(m, dict) and m.get("role") == "assistant":
+                                    if m.get("stopReason") is not None:
+                                        last_stop_reason = str(m.get("stopReason"))
+                                    txt = _extract_text_from_message(m)
+                                    if txt:
+                                        last_assistant_text = txt
+                                    break
+                        if event.get("stopReason") is not None:
+                            last_stop_reason = str(event.get("stopReason"))
+
+                        do_cont, reason, nudge = should_auto_continue(
+                            last_stop_reason,
+                            last_assistant_text,
+                            policy=user_input_policy,
+                            used=auto_continues_used,
+                            max_continues=max_auto_continues,
+                        )
+                        if do_cont and _send_rpc({"type": "prompt", "message": nudge}):
+                            auto_continues_used += 1
+                            auto_continue_reasons.append(reason)
+                            last_stop_reason = None
+                            last_assistant_text = ""
+                        else:
+                            agent_end_event.set()
             except ValueError:
                 pass
 
@@ -242,13 +490,8 @@ def run_pi_headless(
         reader.start()
 
         try:
-            if mode == "rpc" and proc.stdin is not None:
-                payload = json.dumps({"type": "prompt", "message": prompt}) + "\n"
-                try:
-                    proc.stdin.write(payload.encode("utf-8"))
-                    proc.stdin.flush()
-                except BrokenPipeError:
-                    pass
+            if mode == "rpc":
+                _send_rpc({"type": "prompt", "message": prompt})
 
             while True:
                 if proc.poll() is not None:
@@ -262,11 +505,12 @@ def run_pi_headless(
                     break
 
                 if mode == "rpc" and agent_end_event.is_set():
-                    if proc.stdin is not None and not proc.stdin.closed:
-                        try:
-                            proc.stdin.close()
-                        except OSError:
-                            pass
+                    with stdin_lock:
+                        if proc.stdin is not None and not proc.stdin.closed:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
                     grace = min(5.0, max(0.5, remaining))
                     try:
                         proc.wait(timeout=grace)
@@ -284,11 +528,12 @@ def run_pi_headless(
                     except subprocess.TimeoutExpired:
                         pass
         finally:
-            if proc.stdin is not None and not proc.stdin.closed:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
+            with stdin_lock:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
             if proc.poll() is None:
                 _kill_process_group(proc, grace_sec=2.0)
             if proc.stdout is not None and not proc.stdout.closed:
@@ -306,6 +551,12 @@ def run_pi_headless(
         exit_code = 0
     else:
         exit_code = rc if rc is not None else 0
+
+    if stats_out is not None:
+        stats_out["ui_requests_handled"] = ui_requests_handled
+        stats_out["ui_requests"] = ui_request_log
+        stats_out["auto_continues_used"] = auto_continues_used
+        stats_out["auto_continue_reasons"] = auto_continue_reasons
 
     return exit_code, timed_out, wall_sec
 
@@ -364,6 +615,7 @@ def execute_single_run(
         env.update(profile.env)
         notes: list[str] = []
 
+        exec_stats: dict[str, object] = {}
         if adapter.supports_host_pi():
             write_subzero_config(prepared.workspace_dir, profile)
             if dry_run:
@@ -378,6 +630,9 @@ def execute_single_run(
                     launch_mode=profile.launch_mode,
                     prompt=full_prompt,
                     log_path=run_dir / "pi.log",
+                    user_input_policy=profile.user_input_policy,
+                    max_auto_continues=profile.max_auto_continues,
+                    stats_out=exec_stats,
                 )
         else:
             exec_info = adapter.execute_agent(
@@ -396,6 +651,14 @@ def execute_single_run(
                 notes.extend(str(n) for n in exec_info["notes"])
             if dry_run and "dry_run" not in notes:
                 notes.append("dry_run")
+
+        ui_requests_handled = int(exec_stats.get("ui_requests_handled", 0) or 0)
+        auto_continues_used = int(exec_stats.get("auto_continues_used", 0) or 0)
+        if ui_requests_handled > 0:
+            notes.append(f"ui_requests_handled={ui_requests_handled} (policy={profile.user_input_policy})")
+        if auto_continues_used > 0:
+            reasons = ",".join(str(x) for x in (exec_stats.get("auto_continue_reasons") or []))
+            notes.append(f"auto_continues={auto_continues_used} ({reasons})")
 
         if dry_run:
             grade = GradeResult(
@@ -433,6 +696,8 @@ def execute_single_run(
             telemetry=telemetry,
             command=cmd,
             notes=notes,
+            ui_requests_handled=ui_requests_handled,
+            auto_continues_used=auto_continues_used,
         )
 
         (run_dir / "result.json").write_text(

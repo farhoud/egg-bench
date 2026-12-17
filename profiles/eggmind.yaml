@@ -9,6 +9,10 @@ extensions:
   - /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs
   - /Users/farhoud/Workspace/subzero/spike-with-sigil/dist-pi-package/dist/pi-extension.js
 timeout_sec: 21600
+exclude_tools:
+  - ask_user*
+user_input_policy: auto
+max_auto_continues: 5
 worker_parallel: 1
 model_parallel:
   qoherent/big-long-context: 1
