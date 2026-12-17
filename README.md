@@ -53,6 +53,7 @@ uv run egg-bench report runs/<run_id_a> runs/<run_id_b>
 - **Zero secrets in images or logs:** `egg-bench docker-build` fetches `reggiellm-pi` from `http://qdash/release.json` (or stages a local copy) with zero keys baked in; at runtime, `QOHERENT_API_KEY` from `.env` is forwarded via `-e QOHERENT_API_KEY` (process-env inheritance) so the key never appears in `result.json`, `pi.log`, or CLI arguments.
 - **Cross-OS `.venv` isolation:** When running on macOS hosts, the container mounts a separate `<run_dir>/docker-venv` over `/workspace/.venv` (backed by a shared `egg-bench-uv-cache` volume) so Linux tests inside the container and macOS grading on the host never collide.
 - **Full RPC + timeout support:** `docker run --rm -i` streams Pi `--mode rpc` stdin/stdout directly into `egg-bench`'s `extension_ui_request` handler and auto-continue controller, and hard timeouts force-remove (`docker rm -f`) the container.
+- **Terminal-Bench overlay support:** For Terminal-Bench 2.0 / Harbor tasks, `egg-bench` builds the task's untouched `Dockerfile` first and then layers a lightweight overlay from `egg-bench-agent:latest` (`/opt/egg-bench-pi`, static `egg_mind`, `/opt/egg-mind`, `/opt/subzero`, `/opt/reggiellm-pi`, `/root/.agents/subzero.yaml`) — preserving the task's own OS, Node, Python, and system packages while running the same isolated `/pi-agent`, `.env` key forwarding, RPC loop, and post-run worker telemetry export.
 
 ## Portability & Environment Variables
 

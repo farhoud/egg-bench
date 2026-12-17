@@ -1,14 +1,16 @@
 # Multi-stage isolated benchmark runtime for egg-bench:
-#   Stage 1: Compile native Linux `egg_mind` Rust binary
-#   Stage 2: Node 22 + Python 3.12 + uv + Pi + reggiellm-pi + egg-mind + subzero
+#   Stage 1: Compile static musl Linux `egg_mind` binary (runs on Ubuntu/Debian/Alpine TB images)
+#   Stage 2: Node 22 + Python 3.12 + uv + self-contained Pi (/opt/egg-bench-pi) + reggiellm-pi + egg-mind + subzero
 # Zero host ~/.pi/agent files and zero API keys are ever baked into this image.
 
-FROM rust:1.85-slim-bookworm AS egg-mind-builder
+FROM rust:1.86-alpine AS egg-mind-builder
 
+RUN apk add --no-cache musl-dev
 WORKDIR /build/egg-mind
 COPY egg-mind/Cargo.toml egg-mind/Cargo.lock ./
 COPY egg-mind/src ./src
-RUN cargo build --release --locked 2>/dev/null || cargo build --release
+RUN RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked 2>/dev/null \
+    || RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
 
 
 FROM ghcr.io/astral-sh/uv:0.6.14 AS uv-bin
@@ -38,8 +40,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Fast Python environment manager (uv) for Commit0 & MLE-bench workspaces
 COPY --from=uv-bin /uv /uvx /usr/local/bin/
 
-# Install isolated Pi CLI
-RUN npm install -g "${PI_NPM_PACKAGE}" && npm cache clean --force
+# Install isolated Pi CLI into self-contained `/opt/egg-bench-pi` so layering onto
+# Terminal-Bench task images never overwrites the task's own Node.js or npm packages.
+RUN mkdir -p /opt/egg-bench-pi/bin && \
+    cp /usr/local/bin/node /opt/egg-bench-pi/bin/node && \
+    npm install --prefix /opt/egg-bench-pi "${PI_NPM_PACKAGE}" && \
+    npm cache clean --force && \
+    printf '#!/bin/sh\nexport NODE_PATH="/opt/egg-bench-pi/node_modules${NODE_PATH:+:$NODE_PATH}"\nexec /opt/egg-bench-pi/bin/node /opt/egg-bench-pi/node_modules/.bin/pi "$@"\n' \
+        > /opt/egg-bench-pi/bin/pi && \
+    chmod 755 /opt/egg-bench-pi/bin/pi && \
+    ln -sf /opt/egg-bench-pi/bin/pi /usr/local/bin/pi
 
 # Install compiled Linux egg_mind binary, Pi extension, and role skills
 COPY --from=egg-mind-builder /build/egg-mind/target/release/egg_mind /usr/local/bin/egg_mind

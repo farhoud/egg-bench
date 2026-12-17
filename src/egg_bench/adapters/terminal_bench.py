@@ -17,6 +17,18 @@ import yaml
 from egg_bench.adapters.base import BenchmarkAdapter
 from egg_bench.adapters.commit0 import parse_pytest_summary
 from egg_bench.config import portable_path, repo_root
+from egg_bench.docker_runtime import (
+    CONTAINER_EGG_MIND_BIN,
+    CONTAINER_EGG_MIND_DIR,
+    CONTAINER_PI_AGENT,
+    CONTAINER_SUBZERO_EXT,
+    DEFAULT_DOCKER_IMAGE,
+    _is_secret_env_name,
+    _uses_egg_mind,
+    dockerize_profile,
+    prepare_isolated_pi_agent_dir,
+    resolve_runtime_env,
+)
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
 
 _EXCLUDED_TOP_LEVEL = frozenset({"solution.sh", "solution.yaml", ".git"})
@@ -53,6 +65,52 @@ def build_docker_build_cmd(
     return cmd
 
 
+def build_docker_overlay_dockerfile(
+    base_image: str,
+    agent_image: str = DEFAULT_DOCKER_IMAGE,
+) -> str:
+    """Generate a lightweight overlay Dockerfile layering the isolated Pi agent runtime
+    onto an untouched Terminal-Bench task image without overwriting the task's Node/Python/OS."""
+    return (
+        f"FROM {agent_image} AS egg-bench-agent\n"
+        f"FROM {base_image}\n"
+        "\n"
+        "COPY --from=egg-bench-agent /opt/egg-bench-pi /opt/egg-bench-pi\n"
+        "COPY --from=egg-bench-agent /usr/local/bin/egg_mind /usr/local/bin/egg_mind\n"
+        "COPY --from=egg-bench-agent /opt/egg-mind /opt/egg-mind\n"
+        "COPY --from=egg-bench-agent /opt/subzero /opt/subzero\n"
+        "COPY --from=egg-bench-agent /opt/reggiellm-pi /opt/reggiellm-pi\n"
+        "COPY --from=egg-bench-agent /root/.agents/subzero.yaml /root/.agents/subzero.yaml\n"
+        "\n"
+        "RUN ln -sf /opt/egg-bench-pi/bin/pi /usr/local/bin/pi && \\\n"
+        "    mkdir -p /pi-agent /egg-bench-sessions /root/.agents\n"
+        "\n"
+        "ENV PI_CODING_AGENT_DIR=/pi-agent \\\n"
+        "    EGG_MIND_DIR=/opt/egg-mind \\\n"
+        "    EGG_MIND_BIN=/usr/local/bin/egg_mind \\\n"
+        "    SUBZERO_EXT=/opt/subzero/dist-pi-package/dist/pi-extension.js \\\n"
+        "    REGGIELLM_PI_NO_OUTAGE_PROMPT=1 \\\n"
+        "    REGGIELLM_PI_NO_UPDATE_CHECK=1 \\\n"
+        "    PI_TELEMETRY=0\n"
+    )
+
+
+def build_docker_overlay_build_cmd(
+    overlay_dir: Path,
+    image_tag: str,
+) -> list[str]:
+    """Construct the `docker build` command for the TB agent overlay image."""
+    return [
+        "docker",
+        "build",
+        "-t",
+        image_tag,
+        "-f",
+        str(Path(overlay_dir) / "Dockerfile"),
+        str(overlay_dir),
+    ]
+
+
 def build_docker_run_cmd(
     image_tag: str,
     container_name: str,
@@ -62,8 +120,12 @@ def build_docker_run_cmd(
     env: dict[str, str] | None = None,
     mount_workspace: Path | None = None,
     session_dir_in_container: str = "/egg-bench-sessions",
+    pi_agent_dir: Path | None = None,
+    forwarded_keys: list[str] | None = None,
+    network: str | None = None,
+    add_host_gateway: bool = False,
 ) -> list[str]:
-    """Construct the exact detached `docker run` command with session-dir mount."""
+    """Construct the exact detached `docker run` command with session-dir and sterile pi-agent mounts."""
     cmd = [
         "docker",
         "run",
@@ -75,10 +137,33 @@ def build_docker_run_cmd(
         "-v",
         f"{Path(session_dir).resolve()}:{session_dir_in_container}",
     ]
+    if add_host_gateway:
+        cmd.append("--add-host=host.docker.internal:host-gateway")
+    if network and network.strip():
+        cmd.extend(["--network", network.strip()])
+    if pi_agent_dir is not None:
+        cmd.extend(["-v", f"{Path(pi_agent_dir).resolve()}:{CONTAINER_PI_AGENT}"])
+        cmd.extend(["-e", f"PI_CODING_AGENT_DIR={CONTAINER_PI_AGENT}"])
     if mount_workspace is not None:
         cmd.extend(["-v", f"{Path(mount_workspace).resolve()}:{workdir}"])
+    seen_env: set[str] = {"PI_CODING_AGENT_DIR"} if pi_agent_dir is not None else set()
     for key, val in (env or {}).items():
+        if key in seen_env:
+            continue
+        seen_env.add(key)
         cmd.extend(["-e", f"{key}={val}"])
+    for key in (forwarded_keys or []):
+        if key in seen_env:
+            continue
+        seen_env.add(key)
+        if _is_secret_env_name(key):
+            cmd.extend(["-e", key])
+        else:
+            val = (env or {}).get(key)
+            if val is not None:
+                cmd.extend(["-e", f"{key}={val}"])
+            else:
+                cmd.extend(["-e", key])
     for arg in (extra_run_args or []):
         cmd.append(str(arg))
     cmd.extend([image_tag, "sleep", "infinity"])
@@ -91,32 +176,55 @@ def build_docker_agent_cmd(
     prompt: str,
     workdir: str = "/app",
     session_dir_in_container: str = "/egg-bench-sessions",
+    use_container_runtime: bool = False,
 ) -> list[str]:
     """Construct the `docker exec` command that launches headless Pi inside the container."""
-    full_prompt = f"{profile.prompt_prefix}\n\n{prompt}".strip() if profile.prompt_prefix else prompt
-    cmd = [
-        "docker",
-        "exec",
-        "-w",
-        workdir,
-        container_name,
-        "pi",
-        "--session-dir",
-        session_dir_in_container,
-        "--model",
-        profile.model,
-        "--thinking",
-        profile.thinking,
-    ]
-    if profile.no_extensions:
+    eff_profile = dockerize_profile(profile) if use_container_runtime else profile
+    mode = (eff_profile.launch_mode or "print").strip().lower()
+    full_prompt = (
+        f"{eff_profile.prompt_prefix}\n\n{prompt}".strip()
+        if eff_profile.prompt_prefix
+        else prompt
+    )
+
+    cmd = ["docker", "exec"]
+    if use_container_runtime and mode == "rpc":
+        cmd.append("-i")
+    cmd.extend(
+        [
+            "-w",
+            workdir,
+            container_name,
+            "pi",
+            "--session-dir",
+            session_dir_in_container,
+            "--model",
+            eff_profile.model,
+            "--thinking",
+            eff_profile.thinking,
+        ]
+    )
+    if eff_profile.no_extensions:
         cmd.append("--no-extensions")
-    if profile.no_mcp:
+    if eff_profile.no_mcp:
         cmd.append("--no-mcp")
-    for ext in profile.extensions:
+    for ext in eff_profile.extensions:
         cmd.extend(["--extension", ext])
-    for extra in profile.extra_pi_args:
+    if use_container_runtime:
+        if _uses_egg_mind(eff_profile):
+            cmd.extend(["--skill", f"{CONTAINER_EGG_MIND_DIR}/skills/egg-mind-coordinator"])
+        else:
+            cmd.append("--no-skills")
+        if eff_profile.exclude_tools:
+            patterns = [t.strip() for t in eff_profile.exclude_tools if t and t.strip()]
+            if patterns:
+                cmd.extend(["--exclude-tools", ",".join(patterns)])
+    for extra in eff_profile.extra_pi_args:
         cmd.append(str(extra))
-    cmd.extend(["-p", full_prompt])
+    if use_container_runtime and mode == "rpc":
+        cmd.extend(["--mode", "rpc"])
+    else:
+        cmd.extend(["-p", full_prompt])
     return cmd
 
 
@@ -264,31 +372,58 @@ class TerminalBenchAdapter(BenchmarkAdapter):
 
         session_dir = run_dir / "sessions"
         session_dir.mkdir(parents=True, exist_ok=True)
+        pi_agent_dir = run_dir / "pi-agent"
+        prepare_isolated_pi_agent_dir(pi_agent_dir, profile, runtime="docker")
 
         slug = _docker_slug(task.id)
         run_id = _docker_tag_component(run_dir.name)
+        base_image_tag = f"egg-bench-tb-{slug}:{run_id}-base"
         image_tag = f"egg-bench-tb-{slug}:{run_id}"
         container_name = f"egg-bench-tb-{slug}-{run_id}"
+        agent_image = (profile.docker_image or DEFAULT_DOCKER_IMAGE).strip()
+
+        overlay_dir = run_dir / "overlay_ctx"
+        overlay_dir.mkdir(parents=True, exist_ok=True)
+        (overlay_dir / "Dockerfile").write_text(
+            build_docker_overlay_dockerfile(base_image=base_image_tag, agent_image=agent_image),
+            encoding="utf-8",
+        )
 
         docker_build_cmd = build_docker_build_cmd(
             build_ctx=build_ctx,
-            image_tag=image_tag,
+            image_tag=base_image_tag,
             dockerfile=dockerfile,
             build_args=task.raw.get("docker_build_args") or {},
         )
+        docker_overlay_build_cmd = build_docker_overlay_build_cmd(
+            overlay_dir=overlay_dir,
+            image_tag=image_tag,
+        )
+        container_env_fixed = {
+            "EGG_MIND_DIR": CONTAINER_EGG_MIND_DIR,
+            "EGG_MIND_BIN": CONTAINER_EGG_MIND_BIN,
+            "SUBZERO_EXT": CONTAINER_SUBZERO_EXT,
+            "REGGIELLM_PI_NO_OUTAGE_PROMPT": "1",
+            "REGGIELLM_PI_NO_UPDATE_CHECK": "1",
+            "PI_TELEMETRY": "0",
+        }
         docker_run_cmd = build_docker_run_cmd(
             image_tag=image_tag,
             container_name=container_name,
             session_dir=session_dir,
             workdir=workdir,
             extra_run_args=list(task.raw.get("docker_run_args") or []),
-            env=dict(profile.env),
+            env=container_env_fixed,
+            pi_agent_dir=pi_agent_dir,
+            network=profile.docker_network,
+            add_host_gateway=True,
         )
         docker_agent_cmd = build_docker_agent_cmd(
             container_name=container_name,
             profile=profile,
             prompt=task.prompt,
             workdir=workdir,
+            use_container_runtime=True,
         )
         docker_cp_cmd, docker_grade_exec_cmd = build_docker_grade_cmd(
             container_name=container_name,
@@ -307,7 +442,17 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             )
             if proc.returncode != 0:
                 raise RuntimeError(
-                    f"docker build failed for {image_tag}: {proc.stderr.strip()}"
+                    f"docker build failed for {base_image_tag}: {proc.stderr.strip()}"
+                )
+            ov_proc = subprocess.run(
+                docker_overlay_build_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ov_proc.returncode != 0:
+                raise RuntimeError(
+                    f"docker overlay build failed for {image_tag} (ensure '{agent_image}' is built via `egg-bench docker-build`): {ov_proc.stderr.strip()}"
                 )
             image_built = True
 
@@ -315,12 +460,16 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             "execution_mode": execution_mode,
             "task_dir": str(task_dir),
             "build_ctx": str(build_ctx),
+            "overlay_dir": str(overlay_dir),
+            "pi_agent_dir": str(pi_agent_dir),
             "hidden_tests_dir": str(tests_source_dir),
             "tests_subdir": tests_subdir,
             "test_script": test_script,
             "dockerfile": dockerfile,
             "workdir": workdir,
+            "base_image_tag": base_image_tag,
             "image_tag": image_tag,
+            "agent_image": agent_image,
             "container_name": container_name,
             "image_built": image_built,
             "container_started": False,
@@ -328,6 +477,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             "tests_injected": False,
             "planned_commands": {
                 "build": docker_build_cmd,
+                "build_overlay": docker_overlay_build_cmd,
                 "run": docker_run_cmd,
                 "agent": docker_agent_cmd,
                 "grade_cp": docker_cp_cmd,
@@ -359,21 +509,76 @@ class TerminalBenchAdapter(BenchmarkAdapter):
         if execution_mode == "host":
             return None
 
+        from egg_bench.runner import compose_prompt, run_pi_headless, write_subzero_config
+
         session_dir = prepared.run_dir / "sessions"
         session_dir.mkdir(parents=True, exist_ok=True)
+        pi_agent_dir = Path(
+            str(prepared.metadata.get("pi_agent_dir") or (prepared.run_dir / "pi-agent"))
+        )
+        prepare_isolated_pi_agent_dir(pi_agent_dir, profile, runtime="docker")
+
         build_ctx = Path(prepared.metadata["build_ctx"])
         hidden_tests_dir = Path(prepared.metadata["hidden_tests_dir"])
+        base_image_tag = str(
+            prepared.metadata.get("base_image_tag")
+            or f"{prepared.metadata['image_tag']}-base"
+        )
         image_tag = str(prepared.metadata["image_tag"])
+        agent_image = (profile.docker_image or str(prepared.metadata.get("agent_image") or DEFAULT_DOCKER_IMAGE)).strip()
         container_name = str(prepared.metadata["container_name"])
         dockerfile = str(prepared.metadata.get("dockerfile") or "Dockerfile")
         workdir = str(prepared.metadata.get("workdir") or "/app")
         test_script = str(prepared.metadata.get("test_script") or "run-tests.sh")
 
+        overlay_dir = Path(
+            str(prepared.metadata.get("overlay_dir") or (prepared.run_dir / "overlay_ctx"))
+        )
+        overlay_dir.mkdir(parents=True, exist_ok=True)
+        (overlay_dir / "Dockerfile").write_text(
+            build_docker_overlay_dockerfile(base_image=base_image_tag, agent_image=agent_image),
+            encoding="utf-8",
+        )
+
+        # Resolve `.env` (requires QOHERENT_API_KEY for qoherent/* models when not dry-run)
+        runtime_env, forwarded_keys = resolve_runtime_env(
+            profile,
+            require_key=not dry_run,
+        )
+        sub_env = dict(os.environ)
+        sub_env.update(runtime_env)
+
+        # Materialize dockerized `.agents/subzero.yaml` locally so it can be copied into the TB container
+        docker_prof = dockerize_profile(profile)
+        tb_subzero_host_path = write_subzero_config(prepared.workspace_dir, docker_prof)
+
+        container_env_fixed = {
+            "EGG_MIND_DIR": CONTAINER_EGG_MIND_DIR,
+            "EGG_MIND_BIN": CONTAINER_EGG_MIND_BIN,
+            "SUBZERO_EXT": CONTAINER_SUBZERO_EXT,
+            "REGGIELLM_PI_NO_OUTAGE_PROMPT": "1",
+            "REGGIELLM_PI_NO_UPDATE_CHECK": "1",
+            "PI_TELEMETRY": "0",
+        }
+        non_secret_forwarded = {
+            k: runtime_env[k]
+            for k in forwarded_keys
+            if k in runtime_env and not _is_secret_env_name(k) and k not in container_env_fixed
+        }
+        secret_forwarded = [k for k in forwarded_keys if _is_secret_env_name(k)]
+        merged_non_secret = {**container_env_fixed, **non_secret_forwarded}
+
+        full_prompt = compose_prompt(profile, task, prepared)
+
         build_cmd = build_docker_build_cmd(
             build_ctx=build_ctx,
-            image_tag=image_tag,
+            image_tag=base_image_tag,
             dockerfile=dockerfile,
             build_args=task.raw.get("docker_build_args") or {},
+        )
+        build_overlay_cmd = build_docker_overlay_build_cmd(
+            overlay_dir=overlay_dir,
+            image_tag=image_tag,
         )
         run_cmd = build_docker_run_cmd(
             image_tag=image_tag,
@@ -381,13 +586,18 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             session_dir=session_dir,
             workdir=workdir,
             extra_run_args=list(task.raw.get("docker_run_args") or []),
-            env=dict(profile.env),
+            env=merged_non_secret,
+            pi_agent_dir=pi_agent_dir,
+            forwarded_keys=secret_forwarded,
+            network=profile.docker_network,
+            add_host_gateway=True,
         )
         agent_cmd = build_docker_agent_cmd(
             container_name=container_name,
             profile=profile,
-            prompt=prepared.prompt,
+            prompt=full_prompt,
             workdir=workdir,
+            use_container_runtime=True,
         )
         cp_cmd, grade_exec_cmd = build_docker_grade_cmd(
             container_name=container_name,
@@ -398,6 +608,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
 
         planned = {
             "build": build_cmd,
+            "build_overlay": build_overlay_cmd,
             "run": run_cmd,
             "agent": agent_cmd,
             "grade_cp": cp_cmd,
@@ -413,6 +624,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
                 "wall_sec": 0.0,
                 "command": agent_cmd,
                 "planned_commands": planned,
+                "notes": [f"tb_overlay_runtime={agent_image}"],
             }
 
         # Verify Docker daemon is reachable
@@ -445,7 +657,19 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             )
             if build_proc.returncode != 0:
                 raise RuntimeError(
-                    f"Docker image build failed ({image_tag}): {build_proc.stderr.strip()}"
+                    f"Docker task image build failed ({base_image_tag}): {build_proc.stderr.strip()}"
+                )
+            ov_proc = subprocess.run(
+                build_overlay_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ov_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Docker overlay build failed ({image_tag}). "
+                    f"Build '{agent_image}' first with `uv run egg-bench docker-build`: "
+                    f"{ov_proc.stderr.strip()}"
                 )
             prepared.metadata["image_built"] = True
 
@@ -458,6 +682,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
         )
         start_proc = subprocess.run(
             run_cmd,
+            env=sub_env,
             capture_output=True,
             text=True,
             check=False,
@@ -468,35 +693,87 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             )
         prepared.metadata["container_started"] = True
 
-        stdout_log = prepared.run_dir / "agent.stdout.log"
-        stderr_log = prepared.run_dir / "agent.stderr.log"
-        timed_out = False
-        exit_code = 0
-
-        with (
-            stdout_log.open("w", encoding="utf-8") as out_f,
-            stderr_log.open("w", encoding="utf-8") as err_f,
-        ):
-            proc = subprocess.Popen(
-                agent_cmd,
-                stdout=out_f,
-                stderr=err_f,
-                start_new_session=True,
+        # Inject dockerized `.agents/subzero.yaml` (and initialize git if worktree builders are configured)
+        if tb_subzero_host_path is not None and tb_subzero_host_path.is_file():
+            subprocess.run(
+                ["docker", "exec", "-w", workdir, container_name, "mkdir", "-p", ".agents"],
+                capture_output=True,
+                text=True,
+                check=False,
             )
-            try:
-                exit_code = proc.wait(timeout=timeout_sec)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                exit_code = 124
-                _terminate_process_group(proc)
+            subprocess.run(
+                [
+                    "docker",
+                    "cp",
+                    str(tb_subzero_host_path),
+                    f"{container_name}:{workdir.rstrip('/')}/.agents/subzero.yaml",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            agents_cfg = (docker_prof.subzero_yaml or {}).get("agents") or {}
+            uses_worktree = isinstance(agents_cfg, dict) and any(
+                isinstance(a, dict) and str(a.get("workspace", "")).lower() == "worktree"
+                for a in agents_cfg.values()
+            )
+            if uses_worktree:
+                git_init_script = (
+                    "if command -v git >/dev/null 2>&1 && ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then "
+                    "git init -b main && git config user.name egg-bench && git config user.email egg-bench@local && "
+                    "printf '.agents/subzero/\\n.egg-memory/\\n' >> .gitignore && "
+                    "git add -A && git -c commit.gpgsign=false commit --allow-empty -m 'Terminal-Bench baseline'; "
+                    "fi"
+                )
                 subprocess.run(
-                    build_docker_rm_cmd(container_name),
+                    ["docker", "exec", "-w", workdir, container_name, "sh", "-c", git_init_script],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                prepared.metadata["container_started"] = False
-                prepared.metadata["timed_out"] = True
+
+        # Execute Pi over `docker exec -i` using our unified RPC loop (handles extension_ui_request + auto-continue)
+        exec_stats: dict[str, object] = {}
+        log_path = prepared.run_dir / "pi.log"
+        exit_code, timed_out, _ = run_pi_headless(
+            cmd=agent_cmd,
+            cwd=prepared.run_dir,
+            env=sub_env,
+            timeout_sec=timeout_sec,
+            launch_mode=profile.launch_mode,
+            prompt=full_prompt,
+            log_path=log_path,
+            user_input_policy=profile.user_input_policy,
+            max_auto_continues=profile.max_auto_continues,
+            stats_out=exec_stats,
+        )
+        if timed_out:
+            subprocess.run(
+                build_docker_rm_cmd(container_name),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            prepared.metadata["container_started"] = False
+            prepared.metadata["timed_out"] = True
+        else:
+            # Copy subzero worker logs & egg-mind state out for unified telemetry accounting
+            for rel_src, rel_dst in (
+                (".agents/subzero", prepared.workspace_dir / ".agents"),
+                (".egg-memory", prepared.workspace_dir),
+            ):
+                rel_dst.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [
+                        "docker",
+                        "cp",
+                        f"{container_name}:{workdir.rstrip('/')}/{rel_src}",
+                        str(rel_dst),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
 
         wall_sec = round(time.monotonic() - t0, 3)
         return {
@@ -505,9 +782,12 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             "timed_out": timed_out,
             "wall_sec": wall_sec,
             "command": agent_cmd,
-            "stdout_log": str(stdout_log),
-            "stderr_log": str(stderr_log),
+            "log_path": str(log_path),
             "planned_commands": planned,
+            "ui_requests_handled": int(exec_stats.get("ui_requests_handled", 0) or 0),
+            "auto_continues_used": int(exec_stats.get("auto_continues_used", 0) or 0),
+            "auto_continue_reasons": list(exec_stats.get("auto_continue_reasons") or []),
+            "notes": [f"tb_overlay_runtime={agent_image}"],
         }
 
     def grade(

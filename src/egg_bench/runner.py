@@ -719,6 +719,12 @@ def execute_single_run(
             wall_sec = float(exec_info.get("wall_sec", 0.0))
             if "command" in exec_info and exec_info["command"] is not None:
                 cmd = [str(c) for c in exec_info["command"]]
+            if "ui_requests_handled" in exec_info:
+                exec_stats["ui_requests_handled"] = exec_info["ui_requests_handled"]
+            if "auto_continues_used" in exec_info:
+                exec_stats["auto_continues_used"] = exec_info["auto_continues_used"]
+            if "auto_continue_reasons" in exec_info:
+                exec_stats["auto_continue_reasons"] = exec_info["auto_continue_reasons"]
             if "notes" in exec_info and exec_info["notes"]:
                 notes.extend(str(n) for n in exec_info["notes"])
             if dry_run and "dry_run" not in notes:

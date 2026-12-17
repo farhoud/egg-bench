@@ -11,10 +11,17 @@ from egg_bench.adapters.terminal_bench import (
     build_docker_agent_cmd,
     build_docker_build_cmd,
     build_docker_grade_cmd,
+    build_docker_overlay_dockerfile,
     build_docker_rm_cmd,
     build_docker_run_cmd,
 )
-from egg_bench.config import load_task
+from egg_bench.config import load_profile, load_task, repo_root
+from egg_bench.docker_runtime import (
+    CONTAINER_EGG_MIND_DIR,
+    CONTAINER_PI_AGENT,
+    CONTAINER_REGGIELLM_DIR,
+    CONTAINER_SUBZERO_EXT,
+)
 from egg_bench.models import AgentProfile, TaskSpec
 
 
@@ -293,3 +300,76 @@ def test_host_mode_end_to_end_grading_with_hidden_verifier(tmp_path: Path) -> No
     assert pass_grade.metrics["pytest_counts"]["passed"] == 2
     assert pass_grade.metrics["pytest_counts"]["failed"] == 0
     assert pass_grade.metrics["pytest_pass_rate"] == pytest.approx(1.0)
+
+
+def test_terminal_bench_uses_overlay_image_sterile_pi_agent_env_and_rpc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_key = "sk-tb-reggiellm-secret-never-log"
+    monkeypatch.setenv("QOHERENT_API_KEY", secret_key)
+
+    overlay_text = build_docker_overlay_dockerfile(
+        base_image="egg-bench-tb-mips:r1-base",
+        agent_image="egg-bench-agent:latest",
+    )
+    assert "FROM egg-bench-agent:latest AS egg-bench-agent" in overlay_text
+    assert "FROM egg-bench-tb-mips:r1-base" in overlay_text
+    assert "COPY --from=egg-bench-agent /opt/egg-bench-pi /opt/egg-bench-pi" in overlay_text
+    assert "COPY --from=egg-bench-agent /usr/local/bin/egg_mind /usr/local/bin/egg_mind" in overlay_text
+    assert "COPY --from=egg-bench-agent /opt/reggiellm-pi /opt/reggiellm-pi" in overlay_text
+    assert "/usr/local/bin/node" not in overlay_text
+
+    tb_src = _create_mock_tb_task_dir(tmp_path / "make-mips")
+    yaml_path = TerminalBenchAdapter.import_task(tb_src, tmp_path / "tasks")
+    task = load_task(str(yaml_path))
+
+    eggmind = load_profile("eggmind-spec", root=repo_root())
+    vanilla = load_profile("vanilla", root=repo_root())
+    adapter = TerminalBenchAdapter()
+
+    run_dir = tmp_path / "runs" / "tb-eggmind"
+    prepared = adapter.prepare(task, run_dir, eggmind)
+    assert (run_dir / "overlay_ctx" / "Dockerfile").is_file()
+    assert (run_dir / "pi-agent" / "settings.json").is_file()
+    settings = (run_dir / "pi-agent" / "settings.json").read_text(encoding="utf-8")
+    assert CONTAINER_REGGIELLM_DIR in settings
+    assert "compound-engineering-plugin" not in settings
+
+    exec_res = adapter.execute_agent(task, prepared, eggmind, timeout_sec=600, dry_run=True)
+    assert exec_res is not None
+    planned = exec_res["planned_commands"]
+    assert planned["build"][:3] == ["docker", "build", "-t"]
+    assert planned["build"][3].endswith("-base")
+    assert planned["build_overlay"][:3] == ["docker", "build", "-t"]
+    assert planned["build_overlay"][3] == prepared.metadata["image_tag"]
+
+    # Secret forwarded by name only, never logged in planned commands
+    assert secret_key not in " ".join(planned["run"])
+    assert "QOHERENT_API_KEY" in planned["run"]
+    assert f"{(run_dir / 'pi-agent').resolve()}:{CONTAINER_PI_AGENT}" in planned["run"]
+    assert "--add-host=host.docker.internal:host-gateway" in planned["run"]
+
+    # Agent command uses `docker exec -i` + RPC + container paths + coordinator skill
+    agent_cmd = planned["agent"]
+    assert agent_cmd[:3] == ["docker", "exec", "-i"]
+    assert "--mode" in agent_cmd and "rpc" in agent_cmd
+    assert f"{CONTAINER_EGG_MIND_DIR}/extensions/pi/index.mjs" in agent_cmd
+    assert CONTAINER_SUBZERO_EXT in agent_cmd
+    assert f"{CONTAINER_EGG_MIND_DIR}/skills/egg-mind-coordinator" in agent_cmd
+    assert "--exclude-tools" in agent_cmd
+
+    # Dockerized subzero.yaml prepared for injection into TB container
+    sz_path = prepared.workspace_dir / ".agents" / "subzero.yaml"
+    assert sz_path.is_file()
+    assert f"{CONTAINER_EGG_MIND_DIR}/skills/egg-mind-builder" in sz_path.read_text(encoding="utf-8")
+
+    # Vanilla gets --no-skills and zero egg-mind/subzero extensions
+    v_run_dir = tmp_path / "runs" / "tb-vanilla"
+    v_prepared = adapter.prepare(task, v_run_dir, vanilla)
+    v_exec = adapter.execute_agent(task, v_prepared, vanilla, timeout_sec=600, dry_run=True)
+    assert v_exec is not None
+    v_agent = v_exec["planned_commands"]["agent"]
+    assert "--no-skills" in v_agent
+    assert CONTAINER_SUBZERO_EXT not in v_agent
+    assert f"{CONTAINER_EGG_MIND_DIR}/extensions/pi/index.mjs" not in v_agent
