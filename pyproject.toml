@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "egg-bench"
+version = "0.1.0"
+description = "Automated A/B benchmark harness for Pi, egg-mind, and subzero across Commit0, Terminal-Bench, and MLE-bench"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "scikit-learn>=1.5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+egg-bench = "egg_bench.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/egg_bench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

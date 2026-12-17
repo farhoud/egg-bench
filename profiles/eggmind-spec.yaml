@@ -1,0 +1,50 @@
+name: eggmind-spec
+description: Lean egg-mind + subzero profile for closed-spec tasks (staged DAG, no unnecessary 3-contender bakeoff)
+model: qoherent/big-long-context
+thinking: high
+launch_mode: rpc
+no_extensions: false
+no_mcp: true
+extensions:
+  - /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs
+  - /Users/farhoud/Workspace/subzero/spike-with-sigil/dist-pi-package/dist/pi-extension.js
+timeout_sec: 14400
+worker_parallel: 1
+model_parallel:
+  qoherent/big-long-context: 1
+  qoherent/qwen3.8-27b: 1
+  qoherent/qwen3.8-flash-next: 2
+extra_pi_args: []
+env:
+  EGG_MIND_BIN: /Users/farhoud/Workspace/egg-mind/target/release/egg_mind
+subzero_yaml:
+  require_agent: true
+  skills:
+    egg-mind-explorer: /Users/farhoud/Workspace/egg-mind/skills/egg-mind-explorer
+    egg-mind-builder: /Users/farhoud/Workspace/egg-mind/skills/egg-mind-builder
+    egg-mind-critic: /Users/farhoud/Workspace/egg-mind/skills/egg-mind-critic
+  agents:
+    explorer:
+      description: Read-only spec and test analyst; maps module dependency order and exact required API signatures.
+      extensions: [egg-mind]
+      skills: [egg-mind-explorer]
+      tools: [read, bash, egg_next_step, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      tier: small
+    builder:
+      description: Implements ONE focused module in an isolated git worktree strictly preserving baseline API signatures; never edits tests/.
+      workspace: worktree
+      extensions: [egg-mind]
+      skills: [egg-mind-builder]
+      tools: [read, edit, write, bash, egg_next_step, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      tier: medium
+    critic:
+      description: Independent verifier; runs official pytest + mypy + API signature fidelity checks without modifying tests/.
+      extensions: [egg-mind]
+      skills: [egg-mind-critic]
+      tools: [read, bash, egg_next_step, egg_interfaces, egg_inspect, egg_verify, egg_observe]
+      tier: medium
+prompt_prefix: |
+  Load `/skill:egg-mind-coordinator` and follow its workflow strictly in **Build-to-Spec mode**:
+  - This is a closed-specification implementation task with an existing test suite — do NOT run an unnecessary 3-contender architecture bakeoff.
+  - Use a clean staged dependency DAG of small focused leaves (`<= 250-400 LOC` per leaf), preserve all public & internal baseline signatures, and verify every leaf + final integration with `critic`.
+  - Never edit `tests/` and never inspect sibling git branches.

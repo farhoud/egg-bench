@@ -1,0 +1,610 @@
+"""Tests for runner, subzero config injection, process-group timeouts, batching, reporting, and CLI."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+import pytest
+import yaml
+
+from egg_bench.adapters.base import BenchmarkAdapter
+from egg_bench.cli import main as cli_main, parse_model_parallel_args
+from egg_bench.config import load_profile, repo_root
+from egg_bench.models import (
+    AgentProfile,
+    GradeResult,
+    PreparedWorkspace,
+    RunResult,
+    SessionStats,
+    TaskSpec,
+    TelemetrySummary,
+    TokenUsage,
+)
+from egg_bench.reporting import load_run_result, render_ab_markdown, write_comparison_report
+from egg_bench.runner import (
+    apply_parallelism_overrides,
+    build_pi_command,
+    compose_prompt,
+    execute_batch,
+    execute_single_run,
+    run_pi_headless,
+    write_subzero_config,
+)
+
+
+class _DummyAdapter(BenchmarkAdapter):
+    suite = "commit0"
+
+    def __init__(self, delay_sec: float = 0.0, fail_grade: bool = False) -> None:
+        self.delay_sec = delay_sec
+        self.fail_grade = fail_grade
+        self.cleaned: list[Path] = []
+        self.active_count = 0
+        self.max_seen_active = 0
+        self._lock = threading.Lock()
+
+    def prepare(self, task: TaskSpec, run_dir: Path, profile: AgentProfile) -> PreparedWorkspace:
+        ws = run_dir / "workspace"
+        ws.mkdir(parents=True, exist_ok=True)
+        return PreparedWorkspace(
+            task_id=task.id,
+            suite=task.suite,
+            workspace_dir=ws,
+            run_dir=run_dir,
+            prompt=task.prompt,
+        )
+
+    def supports_host_pi(self) -> bool:
+        return False
+
+    def execute_agent(
+        self,
+        task: TaskSpec,
+        prepared: PreparedWorkspace,
+        profile: AgentProfile,
+        timeout_sec: int,
+        dry_run: bool = False,
+    ) -> dict:
+        with self._lock:
+            self.active_count += 1
+            self.max_seen_active = max(self.max_seen_active, self.active_count)
+        try:
+            if self.delay_sec > 0:
+                time.sleep(self.delay_sec)
+        finally:
+            with self._lock:
+                self.active_count -= 1
+        return {
+            "exit_code": 0,
+            "timed_out": False,
+            "wall_sec": self.delay_sec,
+            "command": ["fake-pi", "--profile", profile.name],
+        }
+
+    def grade(self, task: TaskSpec, prepared: PreparedWorkspace) -> GradeResult:
+        if self.fail_grade:
+            raise RuntimeError("boom during grading")
+        return GradeResult(
+            task_id=task.id,
+            suite=task.suite,
+            passed=True,
+            primary_score=0.95,
+            primary_metric_name="pass_rate",
+            integrity_ok=True,
+            summary=f"graded {task.id}",
+        )
+
+    def cleanup(self, prepared: PreparedWorkspace) -> None:
+        self.cleaned.append(prepared.workspace_dir)
+
+
+def test_apply_parallelism_overrides_and_validation() -> None:
+    base = load_profile("eggmind", root=repo_root())
+    orig_model = base.model
+    orig_mp = dict(base.model_parallel)
+
+    updated = apply_parallelism_overrides(
+        base,
+        worker_parallel=2,
+        model_parallel_overrides={"qoherent/custom-fast": 3},
+        model="qoherent/new-model",
+        thinking="medium",
+        timeout_sec=1800,
+    )
+    # Original profile untouched
+    assert base.model == orig_model
+    assert base.model_parallel == orig_mp
+    assert base.worker_parallel == 1
+
+    # Updated profile reflects overrides
+    assert updated.model == "qoherent/new-model"
+    assert updated.thinking == "medium"
+    assert updated.timeout_sec == 1800
+    assert updated.worker_parallel == 2
+    assert updated.model_parallel["qoherent/custom-fast"] == 3
+    assert updated.model_parallel["qoherent/big-long-context"] == 1
+
+    with pytest.raises(ValueError, match="worker_parallel"):
+        apply_parallelism_overrides(base, worker_parallel=0)
+
+    with pytest.raises(ValueError, match="model_parallel"):
+        apply_parallelism_overrides(base, model_parallel_overrides={"m": 0})
+
+    with pytest.raises(ValueError, match="timeout_sec"):
+        apply_parallelism_overrides(base, timeout_sec=0)
+
+
+def test_write_subzero_config_caps_worker_parallel_and_merges_model_parallel(tmp_path: Path) -> None:
+    # Profile without subzero_yaml returns None
+    vanilla = load_profile("vanilla", root=repo_root())
+    assert write_subzero_config(tmp_path / "ws_vanilla", vanilla) is None
+
+    # Profile with worker_parallel=1 strictly caps ALL listed models and profile.model
+    eggmind = load_profile("eggmind", root=repo_root())
+    ws1 = tmp_path / "ws_capped"
+    written = write_subzero_config(ws1, eggmind)
+    assert written == ws1 / ".agents" / "subzero.yaml"
+    assert written.is_file()
+    doc = yaml.safe_load(written.read_text(encoding="utf-8"))
+    assert doc["models"]["parallel"] == {
+        "qoherent/big-long-context": 1,
+        "qoherent/qwen3.8-27b": 1,
+        "qoherent/qwen3.8-flash-next": 1,
+    }
+    # Original subzero_yaml was not mutated
+    assert "models" not in (eggmind.subzero_yaml or {})
+
+    # Profile without worker_parallel preserves per-model parallel overrides cleanly
+    custom = AgentProfile(
+        name="custom",
+        description="test",
+        model="local/big",
+        worker_parallel=None,
+        model_parallel={"local/big": 1, "local/fast": 3},
+        subzero_yaml={"require_agent": True, "models": {"parallel": {"local/existing": 2}}},
+    )
+    ws2 = tmp_path / "ws_model_parallel"
+    written2 = write_subzero_config(ws2, custom)
+    assert written2 is not None
+    doc2 = yaml.safe_load(written2.read_text(encoding="utf-8"))
+    assert doc2["models"]["parallel"] == {
+        "local/existing": 2,
+        "local/big": 1,
+        "local/fast": 3,
+    }
+
+
+def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> None:
+    session_dir = tmp_path / "sessions"
+    print_profile = AgentProfile(
+        name="vanilla",
+        description="baseline",
+        model="qoherent/big-long-context",
+        thinking="high",
+        launch_mode="print",
+        no_mcp=True,
+        no_extensions=True,
+        extensions=[],
+        extra_pi_args=["--verbose"],
+    )
+    cmd_print = build_pi_command(print_profile, session_dir, "Solve X")
+    assert cmd_print == [
+        "pi",
+        "--session-dir",
+        str(session_dir),
+        "--model",
+        "qoherent/big-long-context",
+        "--thinking",
+        "high",
+        "--no-mcp",
+        "--no-extensions",
+        "--verbose",
+        "-p",
+        "--mode",
+        "json",
+        "--",
+        "Solve X",
+    ]
+
+    rpc_profile = AgentProfile(
+        name="eggmind",
+        description="swarm",
+        model="qoherent/big-long-context",
+        thinking="high",
+        launch_mode="rpc",
+        no_mcp=True,
+        no_extensions=False,
+        extensions=["/ext/a.mjs", "/ext/b.js"],
+        prompt_prefix="Use egg-mind.",
+    )
+    cmd_rpc = build_pi_command(rpc_profile, session_dir, "Solve X")
+    assert cmd_rpc == [
+        "pi",
+        "--session-dir",
+        str(session_dir),
+        "--model",
+        "qoherent/big-long-context",
+        "--thinking",
+        "high",
+        "--no-mcp",
+        "-e",
+        "/ext/a.mjs",
+        "-e",
+        "/ext/b.js",
+        "--mode",
+        "rpc",
+    ]
+
+    task = TaskSpec(id="commit0/tinydb", suite="commit0", description="", prompt="Implement tinydb.")
+    prepared = PreparedWorkspace(
+        task_id=task.id,
+        suite=task.suite,
+        workspace_dir=tmp_path,
+        run_dir=tmp_path,
+        prompt="Implement tinydb.",
+    )
+    assert compose_prompt(rpc_profile, task, prepared) == "Use egg-mind.\n\nImplement tinydb."
+    assert compose_prompt(print_profile, task, prepared) == "Implement tinydb."
+
+
+def test_run_pi_headless_rpc_mode_sends_prompt_and_exits_on_agent_end(tmp_path: Path) -> None:
+    script = tmp_path / "fake_pi_rpc.py"
+    received_file = tmp_path / "received.json"
+    script.write_text(
+        "import json, sys, time\n"
+        f"out = {str(received_file)!r}\n"
+        "line = sys.stdin.readline()\n"
+        "with open(out, 'w', encoding='utf-8') as f:\n"
+        "    f.write(line)\n"
+        "print(json.dumps({'type': 'agent_start'}), flush=True)\n"
+        "print(json.dumps({'type': 'agent_end'}), flush=True)\n"
+        "# Wait for stdin EOF like a real RPC loop\n"
+        "sys.stdin.read()\n",
+        encoding="utf-8",
+    )
+    log_path = tmp_path / "pi.log"
+    exit_code, timed_out, wall_sec = run_pi_headless(
+        cmd=[sys.executable, str(script)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=10,
+        launch_mode="rpc",
+        prompt="Hello RPC world",
+        log_path=log_path,
+    )
+    assert exit_code == 0
+    assert timed_out is False
+    assert wall_sec < 5.0
+    received = json.loads(received_file.read_text(encoding="utf-8"))
+    assert received == {"type": "prompt", "message": "Hello RPC world"}
+    assert '"agent_end"' in log_path.read_text(encoding="utf-8")
+
+
+def test_run_pi_headless_kills_entire_process_group_on_timeout(tmp_path: Path) -> None:
+    child_pid_file = tmp_path / "child.pid"
+    script = tmp_path / "spawner.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        f"pid_file = {str(child_pid_file)!r}\n"
+        "child = subprocess.Popen(['sleep', '60'])\n"
+        "with open(pid_file, 'w', encoding='utf-8') as f:\n"
+        "    f.write(str(child.pid))\n"
+        "print('spawned', child.pid, flush=True)\n"
+        "child.wait()\n",
+        encoding="utf-8",
+    )
+    log_path = tmp_path / "timeout.log"
+    exit_code, timed_out, wall_sec = run_pi_headless(
+        cmd=[sys.executable, str(script)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=1,
+        launch_mode="print",
+        prompt="",
+        log_path=log_path,
+    )
+    assert timed_out is True
+    assert exit_code != 0
+    assert wall_sec >= 0.9
+
+    # Verify the spawned grandchild `sleep 60` process was also terminated!
+    assert child_pid_file.is_file()
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    # Give the kernel a tiny moment to reap the killed grandchild
+    alive = True
+    for _ in range(20):
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False, f"Child sleep process {child_pid} survived process-group timeout kill!"
+
+
+def test_execute_single_run_and_batch_ordering(tmp_path: Path) -> None:
+    task_a = TaskSpec(id="commit0/alpha", suite="commit0", description="", prompt="A")
+    task_b = TaskSpec(id="commit0/beta", suite="commit0", description="", prompt="B")
+    prof_1 = AgentProfile(name="vanilla", description="")
+    prof_2 = AgentProfile(name="eggmind", description="")
+
+    # Dry-run single run writes result.json & report.md and calls cleanup
+    dry_adapter = _DummyAdapter()
+    dry_res = execute_single_run(task_a, prof_1, tmp_path / "runs_dry", dry_run=True, adapter=dry_adapter)
+    assert dry_res.notes == ["dry_run"]
+    assert dry_res.grade.primary_metric_name == "dry_run"
+    assert (Path(dry_res.run_dir) / "result.json").is_file()
+    assert (Path(dry_res.run_dir) / "report.md").is_file()
+    assert len(dry_adapter.cleaned) == 1
+
+    # Cleanup runs even if grade raises
+    failing_adapter = _DummyAdapter(fail_grade=True)
+    with pytest.raises(RuntimeError, match="boom"):
+        execute_single_run(task_a, prof_1, tmp_path / "runs_fail", dry_run=False, adapter=failing_adapter)
+    assert len(failing_adapter.cleaned) == 1
+
+    # Sequential batch (max_parallel=1) never exceeds 1 concurrent run and preserves order
+    seq_adapter = _DummyAdapter(delay_sec=0.05)
+    jobs = [(task_a, prof_1), (task_a, prof_2), (task_b, prof_1), (task_b, prof_2)]
+    seq_results = execute_batch(
+        jobs,
+        tmp_path / "runs_seq",
+        max_parallel=1,
+        adapter_factory=lambda _: seq_adapter,
+    )
+    assert seq_adapter.max_seen_active == 1
+    assert [(r.task_id, r.profile) for r in seq_results] == [
+        ("commit0/alpha", "vanilla"),
+        ("commit0/alpha", "eggmind"),
+        ("commit0/beta", "vanilla"),
+        ("commit0/beta", "eggmind"),
+    ]
+
+    # Parallel batch (max_parallel=2) runs concurrently AND still preserves exact job order
+    par_adapter = _DummyAdapter(delay_sec=0.15)
+    par_results = execute_batch(
+        jobs,
+        tmp_path / "runs_par",
+        max_parallel=2,
+        adapter_factory=lambda _: par_adapter,
+    )
+    assert par_adapter.max_seen_active == 2
+    assert [(r.task_id, r.profile) for r in par_results] == [
+        ("commit0/alpha", "vanilla"),
+        ("commit0/alpha", "eggmind"),
+        ("commit0/beta", "vanilla"),
+        ("commit0/beta", "eggmind"),
+    ]
+
+
+def test_reporting_markdown_and_result_json_round_trip(tmp_path: Path) -> None:
+    r1 = RunResult(
+        run_id="20261217T100000Z_commit0_tinydb_vanilla",
+        task_id="commit0/tinydb",
+        suite="commit0",
+        profile="vanilla",
+        started_at="2026-12-17T10:00:00+00:00",
+        finished_at="2026-12-17T10:02:05+00:00",
+        wall_sec=125.0,
+        exit_code=0,
+        timed_out=False,
+        workspace_dir=str(tmp_path / "ws1"),
+        run_dir=str(tmp_path / "run1"),
+        grade=GradeResult(
+            task_id="commit0/tinydb",
+            suite="commit0",
+            passed=False,
+            primary_score=0.75,
+            primary_metric_name="pass_rate",
+            integrity_ok=True,
+            summary="150/200 passed",
+        ),
+        telemetry=TelemetrySummary(
+            main=SessionStats(
+                session_files=1,
+                assistant_turns=12,
+                usage=TokenUsage(
+                    input_tokens=4000,
+                    cache_read_tokens=20000,
+                    output_tokens=1500,
+                    total_tokens=25500,
+                ),
+            ),
+            grand_total_usage=TokenUsage(
+                input_tokens=4000,
+                cache_read_tokens=20000,
+                output_tokens=1500,
+                total_tokens=25500,
+            ),
+        ),
+        command=["pi", "-p", "--mode", "json"],
+    )
+    r2 = RunResult(
+        run_id="20261217T100500Z_commit0_tinydb_eggmind",
+        task_id="commit0/tinydb",
+        suite="commit0",
+        profile="eggmind",
+        started_at="2026-12-17T10:05:00+00:00",
+        finished_at="2026-12-17T10:08:00+00:00",
+        wall_sec=180.0,
+        exit_code=0,
+        timed_out=False,
+        workspace_dir=str(tmp_path / "ws2"),
+        run_dir=str(tmp_path / "run2"),
+        grade=GradeResult(
+            task_id="commit0/tinydb",
+            suite="commit0",
+            passed=True,
+            primary_score=1.0,
+            primary_metric_name="pass_rate",
+            integrity_ok=True,
+            summary="200/200 passed | mypy clean",
+        ),
+        telemetry=TelemetrySummary(
+            main=SessionStats(session_files=1, assistant_turns=6, egg_tool_errors=0),
+            workers=SessionStats(session_files=3, assistant_turns=14, egg_tool_errors=1),
+            worker_count=3,
+            worker_roles={"explorer": 1, "builder": 1, "critic": 1},
+            worker_statuses={"completed": 3},
+            grand_total_usage=TokenUsage(
+                input_tokens=5200,
+                cache_read_tokens=31000,
+                output_tokens=2800,
+                total_tokens=39000,
+            ),
+            egg_root_status="Verified",
+            egg_hazards="0b0000",
+            egg_events=18,
+        ),
+        command=["pi", "--mode", "rpc"],
+    )
+
+    md = render_ab_markdown([r1, r2])
+    for col in (
+        "Profile",
+        "Task",
+        "Passed",
+        "Primary Score",
+        "Integrity",
+        "Wall Time",
+        "Turns",
+        "Uncached Input",
+        "Cache Read",
+        "Output",
+        "Grand Total Tokens",
+        "Workers",
+        "`egg_*` Errors",
+        "`egg-mind` Root Status",
+        "Summary",
+    ):
+        assert col in md
+    assert "| vanilla |" in md
+    assert "| eggmind |" in md
+    assert "39,000" in md
+    assert "6 (+14w)" in md
+    assert "Verified (0b0000)" in md
+    assert "200/200 passed \\| mypy clean" in md
+
+    md_path, json_path = write_comparison_report([r1, r2], tmp_path / "report_out")
+    assert md_path.is_file()
+    assert json_path.is_file()
+    comp_json = json.loads(json_path.read_text(encoding="utf-8"))
+    assert comp_json["count"] == 2
+    assert len(comp_json["runs"]) == 2
+
+    # Round-trip load_run_result from run directory and explicit result.json
+    run2_dir = tmp_path / "saved_run2"
+    run2_dir.mkdir()
+    res_json_path = run2_dir / "result.json"
+    res_json_path.write_text(json.dumps(r2.to_dict(), indent=2), encoding="utf-8")
+
+    loaded_from_dir = load_run_result(run2_dir)
+    loaded_from_file = load_run_result(res_json_path)
+    assert loaded_from_dir == r2
+    assert loaded_from_file == r2
+
+
+def test_cli_helpers_and_list_and_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert parse_model_parallel_args(["m1=1", "org/m2=3"]) == {"m1": 1, "org/m2": 3}
+    with pytest.raises(ValueError):
+        parse_model_parallel_args(["badformat"])
+    with pytest.raises(ValueError):
+        parse_model_parallel_args(["m1=0"])
+
+    rc = cli_main(["list", "--suite", "commit0"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "vanilla" in out
+    assert "commit0/tinydb" in out
+
+    # CLI report subcommand
+    run_dir = tmp_path / "r1"
+    run_dir.mkdir()
+    sample = RunResult(
+        run_id="r1",
+        task_id="commit0/tinydb",
+        suite="commit0",
+        profile="vanilla",
+        started_at="2026-12-17T00:00:00Z",
+        finished_at="2026-12-17T00:00:10Z",
+        wall_sec=10.0,
+        exit_code=0,
+        timed_out=False,
+        workspace_dir=str(tmp_path),
+        run_dir=str(run_dir),
+        grade=GradeResult(
+            task_id="commit0/tinydb",
+            suite="commit0",
+            passed=True,
+            primary_score=1.0,
+            primary_metric_name="pass_rate",
+            summary="all good",
+        ),
+        telemetry=TelemetrySummary(),
+    )
+    (run_dir / "result.json").write_text(json.dumps(sample.to_dict()), encoding="utf-8")
+    out_md = tmp_path / "summary.md"
+    rc_rep = cli_main(["report", str(run_dir), "--out", str(out_md)])
+    assert rc_rep == 0
+    assert out_md.is_file()
+    assert "commit0/tinydb" in out_md.read_text(encoding="utf-8")
+
+
+def test_cli_import_tb_and_import_mle_delegation(tmp_path: Path) -> None:
+    # Minimal Terminal-Bench task dir
+    tb_src = tmp_path / "tb_sample"
+    (tb_src / "tests").mkdir(parents=True)
+    (tb_src / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /app\n", encoding="utf-8")
+    (tb_src / "task.yaml").write_text(
+        yaml.safe_dump({"instruction": "Print hello world to /app/out.txt", "max_agent_timeout_sec": 600}),
+        encoding="utf-8",
+    )
+    (tb_src / "tests" / "run-tests.sh").write_text("#!/bin/sh\ntest -f /app/out.txt\n", encoding="utf-8")
+    tb_out = tmp_path / "out_tb.yaml"
+    assert cli_main(["import-tb", str(tb_src), "--id", "hello-tb", "--out", str(tb_out)]) == 0
+    assert tb_out.is_file()
+    tb_doc = yaml.safe_load(tb_out.read_text(encoding="utf-8"))
+    assert tb_doc["id"] == "terminal_bench/hello-tb"
+    assert tb_doc["suite"] == "terminal_bench"
+
+    # Minimal MLE-bench data dir
+    mle_src = tmp_path / "mle_sample"
+    (mle_src / "public").mkdir(parents=True)
+    (mle_src / "private").mkdir(parents=True)
+    (mle_src / "public" / "sample_submission.csv").write_text("id,target\n1,0\n2,1\n", encoding="utf-8")
+    (mle_src / "private" / "test_labels.csv").write_text("id,target\n1,0\n2,1\n", encoding="utf-8")
+    mle_out = tmp_path / "out_mle.yaml"
+    assert (
+        cli_main(
+            [
+                "import-mle",
+                str(mle_src),
+                "--id",
+                "toy-comp",
+                "--metric",
+                "accuracy",
+                "--direction",
+                "max",
+                "--bronze",
+                "0.75",
+                "--silver",
+                "0.85",
+                "--gold",
+                "0.95",
+                "--out",
+                str(mle_out),
+            ]
+        )
+        == 0
+    )
+    assert mle_out.is_file()
+    mle_doc = yaml.safe_load(mle_out.read_text(encoding="utf-8"))
+    assert mle_doc["id"] == "mle_bench/toy-comp"
+    assert mle_doc["metric"] == "accuracy"
+    assert mle_doc["medals"] == {"bronze": 0.75, "silver": 0.85, "gold": 0.95}
+
