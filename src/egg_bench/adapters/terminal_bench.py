@@ -29,6 +29,7 @@ from egg_bench.docker_runtime import (
     prepare_isolated_pi_agent_dir,
     resolve_docker_extra_hosts,
     resolve_runtime_env,
+    rewrite_loopback_url_for_docker,
 )
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
 
@@ -138,7 +139,7 @@ def build_docker_run_cmd(
         "-v",
         f"{Path(session_dir).resolve()}:{session_dir_in_container}",
     ]
-    if add_host_gateway:
+    if add_host_gateway and not (network and network.strip().lower() == "host"):
         cmd.append("--add-host=host.docker.internal:host-gateway")
     if network and network.strip():
         cmd.extend(["--network", network.strip()])
@@ -546,6 +547,12 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             profile,
             require_key=not dry_run,
         )
+        net_mode = (profile.docker_network or "").strip()
+        if "QOHERENT_BASE_URL" in runtime_env:
+            runtime_env["QOHERENT_BASE_URL"] = rewrite_loopback_url_for_docker(
+                runtime_env["QOHERENT_BASE_URL"],
+                docker_network=net_mode,
+            )
         sub_env = dict(os.environ)
         sub_env.update(runtime_env)
 
@@ -582,7 +589,8 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             image_tag=image_tag,
         )
         tb_extra_run_args = list(task.raw.get("docker_run_args") or [])
-        tb_extra_run_args.extend(resolve_docker_extra_hosts(runtime_env))
+        if net_mode.lower() != "host":
+            tb_extra_run_args.extend(resolve_docker_extra_hosts(runtime_env))
 
         run_cmd = build_docker_run_cmd(
             image_tag=image_tag,
@@ -773,6 +781,24 @@ class TerminalBenchAdapter(BenchmarkAdapter):
                         "cp",
                         f"{container_name}:{workdir.rstrip('/')}/{rel_src}",
                         str(rel_dst),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            # On native Linux, TB containers run as root; hand ownership of bind-mounted logs back to host UID
+            if sys.platform.startswith("linux") and hasattr(os, "getuid") and os.getuid() != 0:
+                uid, gid = os.getuid(), os.getgid()
+                subprocess.run(
+                    [
+                        "docker",
+                        "exec",
+                        container_name,
+                        "chown",
+                        "-R",
+                        f"{uid}:{gid}",
+                        "/egg-bench-sessions",
+                        CONTAINER_PI_AGENT,
                     ],
                     capture_output=True,
                     text=True,

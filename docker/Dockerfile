@@ -91,9 +91,15 @@ RUN set -eu; \
     fi
 
 # Register `egg-mind` named extension globally inside the container for subzero workers
-RUN mkdir -p /root/.agents /pi-agent /sessions /workspace /cache/uv && \
+# (both `/root/.agents/subzero.yaml` for root/TB runs and world-readable `/etc/egg-bench/subzero-global.yaml`
+# for Linux non-root `--user UID:GID` runs)
+RUN mkdir -p /root/.agents /etc/egg-bench /pi-agent /sessions /workspace /cache/uv && \
     printf 'hosts:\n  pi:\n    named_extensions:\n      egg-mind: /opt/egg-mind/extensions/pi/index.mjs\n' \
-    > /root/.agents/subzero.yaml
+    > /etc/egg-bench/subzero-global.yaml && \
+    cp /etc/egg-bench/subzero-global.yaml /root/.agents/subzero.yaml && \
+    chmod -R a+rX /opt/egg-bench-pi /opt/egg-mind /opt/subzero /opt/reggiellm-pi /etc/egg-bench && \
+    chmod 1777 /cache/uv && \
+    if [ ! -f /opt/reggiellm-pi/package.json ]; then chmod 1777 /opt/reggiellm-pi; fi
 
 COPY entrypoint.sh /opt/egg-bench/entrypoint.sh
 RUN chmod 755 /opt/egg-bench/entrypoint.sh

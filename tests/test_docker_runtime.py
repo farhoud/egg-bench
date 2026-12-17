@@ -20,12 +20,14 @@ from egg_bench.docker_runtime import (
     CONTAINER_SUBZERO_EXT,
     CONTAINER_WORKSPACE,
     build_docker_pi_command,
+    docker_user_args,
     dockerize_profile,
     load_dotenv,
     parse_dotenv_text,
     prepare_isolated_pi_agent_dir,
     resolve_docker_extra_hosts,
     resolve_runtime_env,
+    rewrite_loopback_url_for_docker,
     stage_docker_build_context,
 )
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
@@ -277,3 +279,51 @@ def test_resolve_docker_extra_hosts_maps_host_dns_dynamically(
     assert "--add-host=qdash:10.20.30.40" in flags
     assert "--add-host=custom-gw:10.20.30.41" in flags
     assert not any("mahdash" in f for f in flags)
+
+
+def test_linux_non_root_uid_mapping_and_loopback_rewrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("egg_bench.docker_runtime.os.getuid", lambda: 1000)
+    monkeypatch.setattr("egg_bench.docker_runtime.os.getgid", lambda: 1000)
+    assert docker_user_args(platform="linux") == ["--user", "1000:1000", "-e", "HOME=/tmp/bench-home"]
+    assert docker_user_args(platform="darwin") == []
+
+    # Loopback URLs rewrite to host.docker.internal in bridge mode, untouched in --network host
+    assert (
+        rewrite_loopback_url_for_docker("http://127.0.0.1:4000/v1", docker_network=None)
+        == "http://host.docker.internal:4000/v1"
+    )
+    assert (
+        rewrite_loopback_url_for_docker("http://localhost:4000/v1", docker_network="bridge")
+        == "http://host.docker.internal:4000/v1"
+    )
+    assert (
+        rewrite_loopback_url_for_docker("http://127.0.0.1:4000/v1", docker_network="host")
+        == "http://127.0.0.1:4000/v1"
+    )
+
+    # On Linux + --network host: passes --user, omits --add-host, keeps loopback URL intact
+    monkeypatch.setattr("egg_bench.docker_runtime.sys.platform", "linux")
+    prof = load_profile("vanilla", root=repo_root())
+    prof.docker_network = "host"
+    task = load_task("commit0/minitorch", root=repo_root())
+    cmd, sub_env, _ = build_docker_pi_command(
+        profile=prof,
+        task=task,
+        run_id="linux-host-net",
+        workspace_dir=tmp_path / "ws",
+        session_dir=tmp_path / "sessions",
+        pi_agent_dir=tmp_path / "pi-agent",
+        prompt="hi",
+        runtime_env={
+            "QOHERENT_API_KEY": "sk-test",
+            "QOHERENT_BASE_URL": "http://127.0.0.1:4000/v1",
+        },
+        forwarded_keys=["QOHERENT_API_KEY", "QOHERENT_BASE_URL"],
+    )
+    assert "--user" in cmd and "1000:1000" in cmd
+    assert "--network" in cmd and "host" in cmd
+    assert not any(a.startswith("--add-host=") for a in cmd)
+    assert sub_env["QOHERENT_BASE_URL"] == "http://127.0.0.1:4000/v1"

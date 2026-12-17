@@ -10,9 +10,10 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from egg_bench.config import default_path_vars, repo_root
 from egg_bench.models import AgentProfile, TaskSpec
@@ -313,6 +314,46 @@ def resolve_docker_extra_hosts(runtime_env: dict[str, str] | None = None) -> lis
     return flags
 
 
+def docker_user_args(platform: str | None = None) -> list[str]:
+    """Return `--user UID:GID` args on native Linux so bind mounts never become root-owned.
+
+    On macOS Docker Desktop, VirtioFS maps container root writes to the host user automatically.
+    On native Linux, running a container as root leaves root-owned files in `runs/<id>/workspace`,
+    `sessions`, and `pi-agent`, breaking host grading and cleanup. Running with the host's
+    UID/GID plus a writable `HOME=/tmp/bench-home` keeps every artifact owned by the host user.
+    """
+    plat = (platform or sys.platform).lower()
+    if not plat.startswith("linux"):
+        return []
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if getuid is None or getgid is None:
+        return []
+    uid, gid = int(getuid()), int(getgid())
+    if uid == 0:
+        return []
+    return ["--user", f"{uid}:{gid}", "-e", "HOME=/tmp/bench-home"]
+
+
+def rewrite_loopback_url_for_docker(url: str, docker_network: str | None = None) -> str:
+    """Rewrite `localhost` / `127.0.0.1` URLs to `host.docker.internal` in bridge-networked Docker."""
+    if not url or (docker_network and docker_network.strip().lower() == "host"):
+        return url
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in {"localhost", "127.0.0.1"}:
+        return url
+    netloc = "host.docker.internal"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    if parsed.username:
+        auth = parsed.username
+        if parsed.password:
+            auth = f"{auth}:{parsed.password}"
+        netloc = f"{auth}@{netloc}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
 def _make_container_name(run_id: str) -> str:
     slug = _CONTAINER_SLUG_RE.sub("-", run_id).strip("-.")
     return f"egg-bench-{slug}"[:63]
@@ -340,8 +381,25 @@ def build_docker_pi_command(
     image = (container_profile.docker_image or DEFAULT_DOCKER_IMAGE).strip()
 
     sub_env = dict(os.environ)
-    for k, v in (runtime_env or {}).items():
+    effective_runtime_env = dict(runtime_env or {})
+    net_mode = (container_profile.docker_network or "").strip()
+    if "QOHERENT_BASE_URL" in effective_runtime_env:
+        effective_runtime_env["QOHERENT_BASE_URL"] = rewrite_loopback_url_for_docker(
+            effective_runtime_env["QOHERENT_BASE_URL"],
+            docker_network=net_mode,
+        )
+    for k, v in effective_runtime_env.items():
         sub_env[str(k)] = str(v)
+
+    use_host_network = net_mode.lower() == "host"
+    host_mapping_flags = (
+        []
+        if use_host_network
+        else [
+            "--add-host=host.docker.internal:host-gateway",
+            *resolve_docker_extra_hosts(effective_runtime_env),
+        ]
+    )
 
     docker_cmd: list[str] = [
         "docker",
@@ -350,8 +408,8 @@ def build_docker_pi_command(
         "-i",
         "--name",
         container_name,
-        "--add-host=host.docker.internal:host-gateway",
-        *resolve_docker_extra_hosts(runtime_env),
+        *docker_user_args(),
+        *host_mapping_flags,
         "-w",
         CONTAINER_WORKSPACE,
         "-v",
@@ -362,8 +420,8 @@ def build_docker_pi_command(
         f"{Path(pi_agent_dir).resolve()}:{CONTAINER_PI_AGENT}",
     ]
 
-    if container_profile.docker_network and container_profile.docker_network.strip():
-        docker_cmd.extend(["--network", container_profile.docker_network.strip()])
+    if net_mode:
+        docker_cmd.extend(["--network", net_mode])
 
     # Native Linux Python `.venv` overlay so host macOS venvs never collide with Linux containers
     task_deps = [str(d).strip() for d in (task.raw.get("dependencies") or []) if str(d).strip()]
@@ -405,7 +463,7 @@ def build_docker_pi_command(
         if k in seen_keys:
             continue
         seen_keys.add(k)
-        val = (runtime_env or {}).get(k, sub_env.get(k, ""))
+        val = effective_runtime_env.get(k, sub_env.get(k, ""))
         if not val:
             continue
         if _is_secret_env_name(k):

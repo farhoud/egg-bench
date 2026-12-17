@@ -1,12 +1,31 @@
 #!/usr/bin/env bash
-# Isolated container entrypoint for egg-bench.
+# Isolated container entrypoint for egg-bench (macOS Docker Desktop & native Linux).
 # IMPORTANT: All setup output MUST go to stderr (>&2) so stdout stays 100% pure for Pi RPC JSONL.
 set -euo pipefail
 
+# Ensure a writable HOME directory even when invoked on Linux with arbitrary `--user UID:GID`
+if [ -z "${HOME:-}" ] || [ "${HOME}" = "/" ] || [ ! -w "${HOME}" ]; then
+    export HOME="/tmp/bench-home"
+fi
+mkdir -p "${HOME}/.agents" "${HOME}/.cache"
+
 export PATH="${HOME}/.local/bin:${HOME}/.pi/agent/bin:${PATH}"
+
+# Ensure subzero global named_extensions (`egg-mind`) is available under the active $HOME
+if [ ! -f "${HOME}/.agents/subzero.yaml" ] && [ -f /etc/egg-bench/subzero-global.yaml ]; then
+    cp /etc/egg-bench/subzero-global.yaml "${HOME}/.agents/subzero.yaml"
+fi
+
+# Ensure UV_CACHE_DIR is writable (handles Linux non-root UIDs against root-owned named volumes)
+if [ -z "${UV_CACHE_DIR:-}" ] || [ ! -w "${UV_CACHE_DIR}" ]; then
+    export UV_CACHE_DIR="${HOME}/.cache/uv"
+    mkdir -p "${UV_CACHE_DIR}"
+fi
 
 # Allow git operations on bind-mounted workspaces regardless of host UID
 git config --global --add safe.directory '*' >/dev/null 2>&1 || true
+git config --global user.name "${GIT_AUTHOR_NAME:-egg-bench}" >/dev/null 2>&1 || true
+git config --global user.email "${GIT_AUTHOR_EMAIL:-egg-bench@local}" >/dev/null 2>&1 || true
 
 # Optional runtime fallback: if reggiellm-pi wasn't pre-installed during `docker build`,
 # install it via the official qdash installer using QOHERENT_API_KEY from `.env`.
