@@ -26,7 +26,7 @@ from sklearn.metrics import (
 )
 
 from egg_bench.adapters.base import BenchmarkAdapter
-from egg_bench.config import repo_root
+from egg_bench.config import portable_path, repo_root
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
 
 SUPPORTED_METRICS: tuple[str, ...] = (
@@ -1060,6 +1060,12 @@ class MleBenchAdapter(BenchmarkAdapter):
 
         out_path = target_dir / f"{clean_slug}.yaml"
         better_str = "higher" if resolved_direction == "max" else "lower"
+        egg_root = repo_root()
+        try:
+            out_path.expanduser().resolve().relative_to(egg_root)
+            data_dir_value = portable_path(src_dir, root=egg_root)
+        except ValueError:
+            data_dir_value = str(src_dir)
 
         doc: dict[str, Any] = {
             "id": task_id,
@@ -1069,7 +1075,7 @@ class MleBenchAdapter(BenchmarkAdapter):
                 if description
                 else f"MLE-bench competition — {clean_slug} ({canonical_metric})"
             ),
-            "data_dir": str(src_dir),
+            "data_dir": data_dir_value,
             "public_subdir": public_subdir,
             "private_subdir": private_subdir,
             "ground_truth_file": resolved_gt_file,

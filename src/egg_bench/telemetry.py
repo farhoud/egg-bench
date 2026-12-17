@@ -7,12 +7,17 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from typing import Any
 
+from egg_bench.config import default_path_vars
 from egg_bench.models import SessionStats, TelemetrySummary, TokenUsage
 
-DEFAULT_EGG_MIND_BIN = Path("/Users/farhoud/Workspace/egg-mind/target/release/egg_mind")
+
+def resolve_default_egg_mind_bin() -> Path:
+    """Resolve the default `egg_mind` binary portably via env, PATH, or sibling checkout."""
+    return Path(default_path_vars()["EGG_MIND_BIN"])
 
 _ROOT_STATUS_RE = re.compile(r"Root\s+status\s*[:=]\s*([^\n\r|]+)", re.IGNORECASE)
 _HAZARDS_BIN_RE = re.compile(r"hazards\s*=\s*(0b[01_]+)", re.IGNORECASE)
@@ -275,11 +280,17 @@ def _parse_subzero_index(index_path: Path) -> tuple[int, dict[str, int], dict[st
 def _resolve_egg_mind_bin(egg_mind_bin: str | None) -> Path | None:
     candidates: list[Path] = []
     if egg_mind_bin and egg_mind_bin.strip():
-        candidates.append(Path(egg_mind_bin.strip()).expanduser())
+        raw = egg_mind_bin.strip()
+        which_arg = shutil.which(raw) if "/" not in raw and "\\" not in raw else None
+        candidates.append(Path(which_arg) if which_arg else Path(raw).expanduser())
     env_bin = os.environ.get("EGG_MIND_BIN", "").strip()
     if env_bin:
-        candidates.append(Path(env_bin).expanduser())
-    candidates.append(DEFAULT_EGG_MIND_BIN)
+        which_env = shutil.which(env_bin) if "/" not in env_bin and "\\" not in env_bin else None
+        candidates.append(Path(which_env) if which_env else Path(env_bin).expanduser())
+    candidates.append(resolve_default_egg_mind_bin())
+    which_default = shutil.which("egg_mind")
+    if which_default:
+        candidates.append(Path(which_default))
 
     for candidate in candidates:
         if candidate.is_file():

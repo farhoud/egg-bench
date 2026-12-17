@@ -9,7 +9,7 @@ Automated, reproducible **A/B benchmark harness** for evaluating **Vanilla Pi** 
 ## Quickstart
 
 ```sh
-cd /Users/farhoud/Workspace/egg-bench
+cd egg-bench
 uv sync --python 3.12
 
 # List all configured agent profiles and benchmark tasks
@@ -25,7 +25,7 @@ uv run egg-bench ab --task commit0/minitorch --profiles vanilla eggmind-spec --m
 uv run egg-bench ab --task commit0/minitorch --profiles vanilla eggmind-spec --max-parallel 2 --model-parallel qoherent/qwen3.8-flash-next=2
 
 # Grade an existing workspace directly (e.g. a completed Commit0 branch)
-uv run egg-bench grade --task commit0/minitorch --workspace /Users/farhoud/Workspace/minitorch-commit0
+uv run egg-bench grade --task commit0/minitorch --workspace ../minitorch-commit0
 
 # Import a Terminal-Bench task folder or MLE-bench prepared directory
 uv run egg-bench import-tb /path/to/terminal-bench/tasks/make-mips-interpreter
@@ -34,6 +34,19 @@ uv run egg-bench import-mle /path/to/mle-bench/data/spaceship-titanic --metric a
 # Regenerate a side-by-side Markdown/JSON scorecard for any completed runs
 uv run egg-bench report runs/<run_id_a> runs/<run_id_b>
 ```
+
+## Portability & Environment Variables
+
+All shipped profiles and tasks use relative paths and POSIX `${VAR:-default}` templates — no machine-specific paths are hardcoded. If `egg-mind` and `subzero` are checked out as siblings alongside `egg-bench` (`../egg-mind`, `../subzero`), everything works out of the box with zero configuration. On any other layout or CI/GPU server, override via environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `EGG_MIND_DIR` | `../egg-mind` (relative to `egg-bench`) | Path to `egg-mind` checkout (`extensions/pi/index.mjs`, `skills/`) |
+| `EGG_MIND_BIN` | `$EGG_MIND_DIR/target/release/egg_mind` or `egg_mind` on `PATH` | Path to compiled `egg_mind` binary |
+| `SUBZERO_DIR` | `../subzero` (relative to `egg-bench`) | Path to `subzero` checkout |
+| `SUBZERO_EXT` | Auto-discovered under `$SUBZERO_DIR` (`dist-pi-package/dist/pi-extension.js`, `spike-with-sigil/dist-pi-package/dist/pi-extension.js`, or `dist/pi-extension.js`) | Exact path to Subzero's Pi extension entrypoint |
+| `MINITORCH_MIRROR` | `../minitorch-commit0` (falls back to cloning `repo_url` if absent) | Optional offline git mirror for `commit0/minitorch` |
+| `EGG_BENCH_ROOT` | Auto-detected from package install location | Override root directory for `profiles/` and `tasks/` |
 
 ## Key Guardrails Built In
 - **Zero-contamination isolation:** Every run gets a fresh isolated workspace (or Docker container) and dedicated `--session-dir`.

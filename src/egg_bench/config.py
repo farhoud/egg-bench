@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
+import re
+import shutil
 from typing import Any
 
 import yaml
@@ -14,6 +17,16 @@ VALID_SUITES = {"commit0", "terminal_bench", "mle_bench"}
 VALID_LAUNCH_MODES = {"print", "rpc"}
 VALID_USER_INPUT_POLICIES = {"auto", "cancel", "tty"}
 
+_BRACE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^{}]*))?\}")
+_BARE_VAR_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+_PATH_ENV_SUFFIXES = ("_BIN", "_DIR", "_PATH", "_EXT", "_ROOT")
+_SUBZERO_EXT_CANDIDATES = (
+    Path("dist-pi-package/dist/pi-extension.js"),
+    Path("spike-with-sigil/dist-pi-package/dist/pi-extension.js"),
+    Path("dist/pi-extension.js"),
+    Path("pi-extension.js"),
+)
+
 
 def repo_root() -> Path:
     """Resolve the egg-bench repository root directory."""
@@ -23,8 +36,182 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def _expand_str(val: str) -> str:
-    return os.path.expandvars(os.path.expanduser(val))
+def _looks_like_path(val: str) -> bool:
+    return (
+        "/" in val
+        or "\\" in val
+        or val.startswith((".", "~"))
+    )
+
+
+def default_path_vars(root: Path | None = None) -> dict[str, str]:
+    """Compute portable default paths relative to `egg-bench` (overridable via env vars)."""
+    base = (root or repo_root()).resolve()
+    parent = base.parent
+
+    egg_mind_env = os.environ.get("EGG_MIND_DIR", "").strip()
+    if egg_mind_env:
+        egg_mind_dir = Path(egg_mind_env).expanduser()
+        if not egg_mind_dir.is_absolute():
+            egg_mind_dir = base / egg_mind_dir
+        egg_mind_dir = egg_mind_dir.resolve()
+    else:
+        egg_mind_dir = (parent / "egg-mind").resolve()
+
+    egg_mind_bin_env = os.environ.get("EGG_MIND_BIN", "").strip()
+    sibling_bin = (egg_mind_dir / "target" / "release" / "egg_mind").resolve()
+    which_bin = shutil.which("egg_mind")
+    if egg_mind_bin_env:
+        if _looks_like_path(egg_mind_bin_env):
+            p = Path(egg_mind_bin_env).expanduser()
+            egg_mind_bin = str((p if p.is_absolute() else base / p).resolve())
+        else:
+            egg_mind_bin = egg_mind_bin_env
+    elif egg_mind_env or sibling_bin.is_file():
+        egg_mind_bin = str(sibling_bin)
+    elif which_bin:
+        egg_mind_bin = str(Path(which_bin).resolve())
+    else:
+        egg_mind_bin = str(sibling_bin)
+
+    subzero_env = os.environ.get("SUBZERO_DIR", "").strip()
+    if subzero_env:
+        subzero_dir = Path(subzero_env).expanduser()
+        if not subzero_dir.is_absolute():
+            subzero_dir = base / subzero_dir
+        subzero_dir = subzero_dir.resolve()
+    else:
+        subzero_dir = (parent / "subzero").resolve()
+
+    subzero_ext_env = os.environ.get("SUBZERO_EXT", "").strip()
+    if subzero_ext_env:
+        p = Path(subzero_ext_env).expanduser()
+        subzero_ext = str((p if p.is_absolute() else base / p).resolve())
+    else:
+        found_ext: Path | None = None
+        for rel_candidate in _SUBZERO_EXT_CANDIDATES:
+            candidate_path = (subzero_dir / rel_candidate).resolve()
+            if candidate_path.is_file():
+                found_ext = candidate_path
+                break
+        subzero_ext = str(
+            found_ext or (subzero_dir / _SUBZERO_EXT_CANDIDATES[0]).resolve()
+        )
+
+    return {
+        "EGG_BENCH_ROOT": str(base),
+        "EGG_MIND_DIR": str(egg_mind_dir),
+        "EGG_MIND_BIN": egg_mind_bin,
+        "SUBZERO_DIR": str(subzero_dir),
+        "SUBZERO_EXT": subzero_ext,
+    }
+
+
+def expand_template(val: str, extra_vars: dict[str, str] | None = None) -> str:
+    """Expand POSIX `${VAR:-default}`, `${VAR-default}`, `${VAR}`, `$VAR`, and `~`."""
+    vars_map = extra_vars or {}
+    text = val
+
+    for _ in range(5):
+        changed = False
+
+        def _replace_brace(match: re.Match[str]) -> str:
+            nonlocal changed
+            name, op, default = match.group(1), match.group(2), match.group(3)
+            env_val = os.environ.get(name)
+            extra_val = vars_map.get(name)
+
+            if op == ":-":
+                changed = True
+                if env_val:
+                    return env_val
+                if extra_val:
+                    return extra_val
+                return default or ""
+            if op == "-":
+                changed = True
+                if env_val is not None:
+                    return env_val
+                if extra_val is not None:
+                    return extra_val
+                return default or ""
+
+            if env_val is not None:
+                changed = True
+                return env_val
+            if extra_val is not None:
+                changed = True
+                return extra_val
+            return match.group(0)
+
+        new_text = _BRACE_VAR_RE.sub(_replace_brace, text)
+        text = new_text
+        if not changed:
+            break
+
+    def _replace_bare(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in os.environ:
+            return os.environ[name]
+        if name in vars_map:
+            return vars_map[name]
+        return match.group(0)
+
+    text = _BARE_VAR_RE.sub(_replace_bare, text)
+    return os.path.expanduser(text)
+
+
+def resolve_path_value(
+    val: str,
+    base_dir: Path,
+    extra_vars: dict[str, str] | None = None,
+) -> str:
+    """Expand template variables and resolve relative paths against `base_dir`."""
+    expanded = expand_template(val, extra_vars).strip()
+    if not expanded:
+        return ""
+    p = Path(expanded)
+    if not p.is_absolute():
+        p = (base_dir / p).resolve()
+    return str(p)
+
+
+def portable_path(path: Path, root: Path | None = None) -> str:
+    """Return a repo-relative POSIX path if `path` lies inside `root`, else resolved absolute path."""
+    resolved = Path(path).expanduser().resolve()
+    base = (root or repo_root()).resolve()
+    try:
+        return resolved.relative_to(base).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def _resolve_subzero_yaml(
+    raw_subzero: Any,
+    base_dir: Path,
+    vars_map: dict[str, str],
+) -> Any:
+    if not isinstance(raw_subzero, dict):
+        return raw_subzero
+    cfg = copy.deepcopy(raw_subzero)
+    skills = cfg.get("skills")
+    if isinstance(skills, dict):
+        resolved_skills: dict[str, Any] = {}
+        for k, v in skills.items():
+            if isinstance(v, str) and v.strip():
+                expanded = expand_template(v.strip(), vars_map)
+                if _looks_like_path(expanded):
+                    resolved_skills[str(k)] = resolve_path_value(v.strip(), base_dir, vars_map)
+                else:
+                    resolved_skills[str(k)] = expanded
+            else:
+                resolved_skills[str(k)] = v
+        cfg["skills"] = resolved_skills
+    return cfg
+
+
+def _expand_str(val: str, extra_vars: dict[str, str] | None = None) -> str:
+    return expand_template(val, extra_vars)
 
 
 def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
@@ -67,9 +254,22 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
             raise ValueError(f"model_parallel[{k!r}] must be >= 1 in {candidate}")
         model_parallel[str(k)] = iv
 
-    extensions = [_expand_str(str(p)) for p in (doc.get("extensions") or [])]
-    env = {str(k): _expand_str(str(v)) for k, v in (doc.get("env") or {}).items()}
+    vars_map = default_path_vars(base)
+    extensions = [
+        resolve_path_value(str(p), base, vars_map)
+        for p in (doc.get("extensions") or [])
+        if str(p).strip()
+    ]
+    env: dict[str, str] = {}
+    for k, v in (doc.get("env") or {}).items():
+        key = str(k)
+        expanded_val = expand_template(str(v), vars_map)
+        if key.endswith(_PATH_ENV_SUFFIXES) and expanded_val.strip() and _looks_like_path(expanded_val.strip()):
+            env[key] = resolve_path_value(str(v), base, vars_map)
+        else:
+            env[key] = expanded_val
     extra_pi_args = [str(a) for a in (doc.get("extra_pi_args") or [])]
+    subzero_yaml = _resolve_subzero_yaml(doc.get("subzero_yaml"), base, vars_map)
 
     user_input_policy = str(doc.get("user_input_policy", "auto")).strip().lower()
     if user_input_policy not in VALID_USER_INPUT_POLICIES:
@@ -107,7 +307,7 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
         max_auto_continues=max_auto_continues,
         exclude_tools=exclude_tools,
         autonomous_directive=autonomous_directive,
-        subzero_yaml=doc.get("subzero_yaml"),
+        subzero_yaml=subzero_yaml,
         prompt_prefix=str(doc.get("prompt_prefix", "")).strip(),
         source_path=str(candidate.resolve()),
     )
@@ -141,12 +341,13 @@ def load_task(id_or_path: str, root: Path | None = None) -> TaskSpec:
     if timeout_sec <= 0:
         raise ValueError(f"timeout_sec must be > 0 in {candidate}")
 
-    # Expand ~/$VARS on common path fields in raw dict
+    # Expand ~/${VAR:-default} and resolve relative paths on common path fields
+    vars_map = default_path_vars(base)
     expanded: dict[str, Any] = dict(doc)
     for path_key in ("local_mirror", "task_dir", "data_dir"):
         val = expanded.get(path_key)
         if isinstance(val, str) and val.strip():
-            expanded[path_key] = _expand_str(val.strip())
+            expanded[path_key] = resolve_path_value(val.strip(), base, vars_map)
 
     return TaskSpec(
         id=task_id,

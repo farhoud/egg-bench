@@ -10,6 +10,8 @@ import yaml
 from egg_bench.config import (
     VALID_LAUNCH_MODES,
     VALID_SUITES,
+    default_path_vars,
+    expand_template,
     list_profiles,
     list_tasks,
     load_profile,
@@ -17,6 +19,7 @@ from egg_bench.config import (
     repo_root,
 )
 from egg_bench.models import GradeResult, SessionStats, TelemetrySummary, TokenUsage
+from egg_bench.runner import write_subzero_config
 
 
 def test_all_shipped_profiles_load_and_validate() -> None:
@@ -151,3 +154,76 @@ def test_token_usage_add_and_serialization() -> None:
         primary_metric_name="pass_rate",
     )
     assert grade.to_dict()["passed"] is True
+
+
+def test_portable_template_expansion_and_env_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bench = tmp_path / "egg-bench"
+    fake_egg = tmp_path / "egg-mind"
+    fake_subzero = tmp_path / "subzero"
+    fake_ext = fake_subzero / "dist-pi-package" / "dist" / "pi-extension.js"
+    fake_ext.parent.mkdir(parents=True)
+    fake_ext.write_text("// stub\n", encoding="utf-8")
+    fake_bench.mkdir()
+    fake_egg.mkdir()
+
+    for var in ("EGG_BENCH_ROOT", "EGG_MIND_DIR", "EGG_MIND_BIN", "SUBZERO_DIR", "SUBZERO_EXT", "MINITORCH_MIRROR"):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1) Sibling discovery works with zero env vars
+    vars_map = default_path_vars(root=fake_bench)
+    assert Path(vars_map["EGG_MIND_DIR"]) == fake_egg.resolve()
+    assert Path(vars_map["SUBZERO_EXT"]) == fake_ext.resolve()
+    assert expand_template("${MINITORCH_MIRROR:-../minitorch-commit0}", vars_map) == "../minitorch-commit0"
+
+    # 2) Explicit env overrides take precedence for profiles and tasks
+    custom_egg = tmp_path / "custom-egg-mind"
+    custom_bin = tmp_path / "bin" / "egg_mind"
+    custom_ext = tmp_path / "custom-subzero" / "pi-extension.js"
+    custom_mirror = tmp_path / "mirrors" / "minitorch"
+    monkeypatch.setenv("EGG_MIND_DIR", str(custom_egg))
+    monkeypatch.setenv("EGG_MIND_BIN", str(custom_bin))
+    monkeypatch.setenv("SUBZERO_EXT", str(custom_ext))
+    monkeypatch.setenv("MINITORCH_MIRROR", str(custom_mirror))
+
+    eggmind = load_profile("eggmind", root=repo_root())
+    assert Path(eggmind.extensions[0]) == (custom_egg / "extensions" / "pi" / "index.mjs").resolve()
+    assert Path(eggmind.extensions[1]) == custom_ext.resolve()
+    assert Path(eggmind.env["EGG_MIND_BIN"]) == custom_bin.resolve()
+    assert eggmind.subzero_yaml is not None
+    assert Path(eggmind.subzero_yaml["skills"]["egg-mind-builder"]) == (
+        custom_egg / "skills" / "egg-mind-builder"
+    ).resolve()
+
+    # Materialized .agents/subzero.yaml preserves resolved skill paths
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sz_path = write_subzero_config(ws, eggmind)
+    assert sz_path is not None
+    written = yaml.safe_load(sz_path.read_text(encoding="utf-8"))
+    assert Path(written["skills"]["egg-mind-critic"]) == (custom_egg / "skills" / "egg-mind-critic").resolve()
+
+    task = load_task("commit0/minitorch", root=repo_root())
+    assert Path(task.raw["local_mirror"]) == custom_mirror.resolve()
+
+
+def test_no_hardcoded_personal_paths_in_repo() -> None:
+    root = repo_root()
+    targets = [
+        root / "README.md",
+        root / "pyproject.toml",
+        *(root / "profiles").rglob("*.yaml"),
+        *(root / "tasks").rglob("*.yaml"),
+        *(root / "src").rglob("*.py"),
+    ]
+    offenders: list[str] = []
+    for path in targets:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if "/Users/" in line or "/home/" in line:
+                offenders.append(f"{path.relative_to(root)}:{lineno}: {line.strip()}")
+    assert not offenders, "Hardcoded personal paths found:\n" + "\n".join(offenders)

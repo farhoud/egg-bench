@@ -6,8 +6,8 @@ launch_mode: rpc
 no_extensions: false
 no_mcp: true
 extensions:
-  - /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs
-  - /Users/farhoud/Workspace/subzero/spike-with-sigil/dist-pi-package/dist/pi-extension.js
+  - ${EGG_MIND_DIR}/extensions/pi/index.mjs
+  - ${SUBZERO_EXT}
 timeout_sec: 14400
 exclude_tools:
   - ask_user*
@@ -20,13 +20,13 @@ model_parallel:
   qoherent/qwen3.8-flash-next: 2
 extra_pi_args: []
 env:
-  EGG_MIND_BIN: /Users/farhoud/Workspace/egg-mind/target/release/egg_mind
+  EGG_MIND_BIN: ${EGG_MIND_BIN}
 subzero_yaml:
   require_agent: true
   skills:
-    egg-mind-explorer: /Users/farhoud/Workspace/egg-mind/skills/egg-mind-explorer
-    egg-mind-builder: /Users/farhoud/Workspace/egg-mind/skills/egg-mind-builder
-    egg-mind-critic: /Users/farhoud/Workspace/egg-mind/skills/egg-mind-critic
+    egg-mind-explorer: ${EGG_MIND_DIR}/skills/egg-mind-explorer
+    egg-mind-builder: ${EGG_MIND_DIR}/skills/egg-mind-builder
+    egg-mind-critic: ${EGG_MIND_DIR}/skills/egg-mind-critic
   agents:
     explorer:
       description: Read-only spec and test analyst; maps module dependency order and exact required API signatures.

@@ -3,7 +3,7 @@ suite: commit0
 description: Implement the MiniTorch autograd, tensor, Numba FastOps, NN, and Conv library from Commit 0
 repo_url: https://github.com/commit-0/minitorch.git
 branch: commit0_combined
-local_mirror: /Users/farhoud/Workspace/minitorch-commit0
+local_mirror: ${MINITORCH_MIRROR:-../minitorch-commit0}
 local_mirror_ref: commit0-baseline
 package_dir: minitorch
 tests_dir: tests

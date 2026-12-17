@@ -16,6 +16,7 @@ import yaml
 
 from egg_bench.adapters.base import BenchmarkAdapter
 from egg_bench.adapters.commit0 import parse_pytest_summary
+from egg_bench.config import portable_path, repo_root
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
 
 _EXCLUDED_TOP_LEVEL = frozenset({"solution.sh", "solution.yaml", ".git"})
@@ -862,11 +863,25 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             suffix = f" ({tags})" if tags else ""
             description = f"Terminal-Bench — {first_line}{suffix}"
 
+        if out_path is not None:
+            dest = Path(out_path)
+        else:
+            root = Path(tasks_root)
+            tb_dir = root if root.name == "terminal_bench" else root / "terminal_bench"
+            dest = tb_dir / f"{slug}.yaml"
+
+        egg_root = repo_root()
+        try:
+            dest.expanduser().resolve().relative_to(egg_root)
+            task_dir_value = portable_path(src, root=egg_root)
+        except ValueError:
+            task_dir_value = str(src)
+
         doc: dict[str, Any] = {
             "id": final_task_id,
             "suite": cls.suite,
             "description": description,
-            "task_dir": str(src),
+            "task_dir": task_dir_value,
             "dockerfile": dockerfile,
             "workdir": str(meta.get("workdir") or "/app"),
             "tests_subdir": tests_subdir,
@@ -880,13 +895,6 @@ class TerminalBenchAdapter(BenchmarkAdapter):
         if meta.get("difficulty"):
             doc["difficulty"] = str(meta["difficulty"]).strip()
         doc["prompt"] = prompt
-
-        if out_path is not None:
-            dest = Path(out_path)
-        else:
-            root = Path(tasks_root)
-            tb_dir = root if root.name == "terminal_bench" else root / "terminal_bench"
-            dest = tb_dir / f"{slug}.yaml"
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(
