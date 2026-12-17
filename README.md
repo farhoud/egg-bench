@@ -6,23 +6,35 @@ Automated, reproducible **A/B benchmark harness** for evaluating **Vanilla Pi** 
 - **Terminal-Bench 2.0 / Harbor** — Docker-isolated long-horizon CLI/systems tasks (`task.yaml` + `Dockerfile` + post-run hidden `tests/`), with task importer.
 - **MLE-bench / Kaggle** — Data Science & ML competitions with strict train/hidden-label isolation, `submission.csv` validation, standard metrics (`roc_auc`, `log_loss`, `rmse`, `rmsle`, `accuracy`, `macro_f1`, `mae`), and official Bronze/Silver/Gold medal grading.
 
-## Quickstart
+## Quickstart (Isolated Docker Runtime)
+
+All shipped profiles run Pi inside an isolated Docker container (`runtime: docker`) so your personal `~/.pi/agent` (plugins, MCPs, skills, sessions) is **never** touched or mixed into benchmark runs. The only credential required is your ReggiLLM API key in a gitignored `.env` file:
 
 ```sh
 cd egg-bench
 uv sync --python 3.12
 
-# List all configured agent profiles and benchmark tasks
+# 1. Configure ONLY your ReggiLLM key in `.env` (gitignored)
+cp .env.example .env
+# Edit .env and set: QOHERENT_API_KEY=<your-reggiellm-key>
+
+# 2. Build the isolated agent image once (bundles Pi + reggiellm-pi + Linux egg_mind + subzero)
+uv run egg-bench docker-build
+
+# 3. List all configured agent profiles and benchmark tasks
 uv run egg-bench list
 
-# Run a single arm on a task
+# 4. Run a single isolated arm in Docker
 uv run egg-bench run --task commit0/minitorch --profile vanilla
 
-# Run an automated A/B comparison sequentially (default `--max-parallel 1`, safe for local models)
+# 5. Run an automated A/B comparison sequentially (default `--max-parallel 1`, safe for local models)
 uv run egg-bench ab --task commit0/minitorch --profiles vanilla eggmind-spec --max-parallel 1 --worker-parallel 1 --dry-run
 
 # Scale up outer runs or inner subzero worker concurrency when capacity allows
 uv run egg-bench ab --task commit0/minitorch --profiles vanilla eggmind-spec --max-parallel 2 --model-parallel qoherent/qwen3.8-flash-next=2
+
+# Optional: run directly on host (still isolated into `<run_dir>/pi-agent`)
+uv run egg-bench run --task commit0/minitorch --profile vanilla --runtime host
 
 # Grade an existing workspace directly (e.g. a completed Commit0 branch)
 uv run egg-bench grade --task commit0/minitorch --workspace ../minitorch-commit0
@@ -34,6 +46,13 @@ uv run egg-bench import-mle /path/to/mle-bench/data/spaceship-titanic --metric a
 # Regenerate a side-by-side Markdown/JSON scorecard for any completed runs
 uv run egg-bench report runs/<run_id_a> runs/<run_id_b>
 ```
+
+## Isolated Docker Architecture
+
+- **Zero host Pi mixing:** Every run synthesizes a sterile `<run_dir>/pi-agent/settings.json` mounted at `/pi-agent` (`PI_CODING_AGENT_DIR=/pi-agent`) with **only** `/opt/reggiellm-pi` enabled — personal plugins (`compound-engineering-plugin`, `pi-ask-user`, `sigil-v2`), `mcp.json`, personal `skills/`, and `sessions/` are never mounted or copied.
+- **Zero secrets in images or logs:** `egg-bench docker-build` fetches `reggiellm-pi` from `http://qdash/release.json` (or stages a local copy) with zero keys baked in; at runtime, `QOHERENT_API_KEY` from `.env` is forwarded via `-e QOHERENT_API_KEY` (process-env inheritance) so the key never appears in `result.json`, `pi.log`, or CLI arguments.
+- **Cross-OS `.venv` isolation:** When running on macOS hosts, the container mounts a separate `<run_dir>/docker-venv` over `/workspace/.venv` (backed by a shared `egg-bench-uv-cache` volume) so Linux tests inside the container and macOS grading on the host never collide.
+- **Full RPC + timeout support:** `docker run --rm -i` streams Pi `--mode rpc` stdin/stdout directly into `egg-bench`'s `extension_ui_request` handler and auto-continue controller, and hard timeouts force-remove (`docker rm -f`) the container.
 
 ## Portability & Environment Variables
 

@@ -15,12 +15,19 @@ from egg_bench.adapters import get_adapter
 from egg_bench.adapters.mle_bench import MleBenchAdapter
 from egg_bench.adapters.terminal_bench import TerminalBenchAdapter
 from egg_bench.config import (
+    VALID_RUNTIMES,
     VALID_SUITES,
     list_profiles,
     list_tasks,
     load_profile,
     load_task,
     repo_root,
+)
+from egg_bench.docker_runtime import (
+    DEFAULT_DOCKER_IMAGE,
+    DEFAULT_PI_NPM_PACKAGE,
+    DEFAULT_REGGIELLM_BASE,
+    build_docker_image,
 )
 from egg_bench.models import PreparedWorkspace
 from egg_bench.reporting import load_run_result, render_ab_markdown, write_comparison_report
@@ -50,10 +57,55 @@ def parse_model_parallel_args(items: Sequence[str] | None) -> dict[str, int]:
     return overrides
 
 
+def parse_env_args(items: Sequence[str] | None) -> dict[str, str]:
+    """Parse `KEY=VALUE` CLI override arguments into a dict."""
+    overrides: dict[str, str] = {}
+    if not items:
+        return overrides
+    for raw in items:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --docker-env entry {raw!r}; expected format 'KEY=VALUE'")
+        key, val = raw.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid --docker-env entry {raw!r}; key cannot be empty")
+        overrides[key] = val
+    return overrides
+
+
 def _add_profile_override_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default=None, help="Override Pi model ID")
     parser.add_argument("--thinking", default=None, help="Override Pi thinking level")
     parser.add_argument("--timeout", type=int, default=None, help="Override timeout in seconds")
+    parser.add_argument(
+        "--runtime",
+        choices=sorted(VALID_RUNTIMES),
+        default=None,
+        help="Execution runtime: docker (isolated container, default in shipped profiles) or host",
+    )
+    parser.add_argument(
+        "--docker-image",
+        default=None,
+        help=f"Docker image tag for --runtime docker (default: {DEFAULT_DOCKER_IMAGE})",
+    )
+    parser.add_argument(
+        "--docker-network",
+        default=None,
+        help="Optional Docker network name (e.g. host)",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Path to .env file containing QOHERENT_API_KEY (default: <repo>/.env)",
+    )
+    parser.add_argument(
+        "--docker-env",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="KEY=VAL",
+        help="Additional environment variable(s) to pass into the container",
+    )
     parser.add_argument(
         "--worker-parallel",
         type=int,
@@ -105,7 +157,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
     else:
         for p in profiles:
             wp = f"worker_parallel={p.worker_parallel}" if p.worker_parallel is not None else "worker_parallel=auto"
-            print(f"  - {p.name:<16} mode={p.launch_mode:<5} model={p.model} ({wp}) — {p.description}")
+            print(f"  - {p.name:<16} runtime={p.runtime:<6} mode={p.launch_mode:<5} model={p.model} ({wp}) — {p.description}")
 
     print()
     header = f"Tasks (suite={args.suite}):" if args.suite else "Tasks:"
@@ -123,6 +175,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     task = load_task(args.task, root=root)
     profile = load_profile(args.profile, root=root)
     mp_overrides = parse_model_parallel_args(args.model_parallel)
+    docker_env_overrides = parse_env_args(args.docker_env)
     profile = apply_parallelism_overrides(
         profile,
         worker_parallel=args.worker_parallel,
@@ -132,6 +185,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout,
         user_input_policy=args.user_input_policy,
         max_auto_continues=args.max_auto_continues,
+        runtime=args.runtime,
+        docker_image=args.docker_image,
+        docker_network=args.docker_network,
+        env_file=args.env_file,
+        docker_env=docker_env_overrides or None,
     )
     if args.timeout is not None:
         task = copy.deepcopy(task)
@@ -165,6 +223,7 @@ def _cmd_ab(args: argparse.Namespace) -> int:
         raise ValueError(f"--max-parallel must be >= 1, got {args.max_parallel}")
 
     mp_overrides = parse_model_parallel_args(args.model_parallel)
+    docker_env_overrides = parse_env_args(args.docker_env)
     tasks = []
     for tid in deduped_task_ids:
         t = load_task(tid, root=root)
@@ -185,6 +244,11 @@ def _cmd_ab(args: argparse.Namespace) -> int:
             timeout_sec=args.timeout,
             user_input_policy=args.user_input_policy,
             max_auto_continues=args.max_auto_continues,
+            runtime=args.runtime,
+            docker_image=args.docker_image,
+            docker_network=args.docker_network,
+            env_file=args.env_file,
+            docker_env=docker_env_overrides or None,
         )
         profiles.append(p)
 
@@ -316,12 +380,67 @@ def _cmd_import_mle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_docker_build(args: argparse.Namespace) -> int:
+    root = repo_root()
+    reggie_dir = Path(args.reggiellm_dir) if args.reggiellm_dir else None
+    cmd = build_docker_image(
+        image=args.image,
+        pi_package=args.pi_package,
+        reggiellm_base=args.reggiellm_base,
+        reggiellm_dir=reggie_dir,
+        use_local_reggiellm=not args.no_local_reggiellm,
+        no_cache=args.no_cache,
+        dry_run=args.dry_run,
+        root=root,
+    )
+    if args.dry_run:
+        print("Dry-run docker build command:")
+        print(" ".join(cmd))
+    else:
+        print(f"Built isolated Docker image: {args.image}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="egg-bench",
         description="Automated A/B benchmark harness for Pi, egg-mind, and subzero.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    # docker-build
+    p_db = sub.add_parser(
+        "docker-build",
+        help="Build the isolated Docker image bundling Pi, reggiellm-pi, egg-mind, and subzero",
+    )
+    p_db.add_argument(
+        "--image",
+        default=DEFAULT_DOCKER_IMAGE,
+        help=f"Docker image tag to build (default: {DEFAULT_DOCKER_IMAGE})",
+    )
+    p_db.add_argument(
+        "--pi-package",
+        default=DEFAULT_PI_NPM_PACKAGE,
+        help=f"Pi npm package spec to install in container (default: {DEFAULT_PI_NPM_PACKAGE})",
+    )
+    p_db.add_argument(
+        "--reggiellm-base",
+        default=DEFAULT_REGGIELLM_BASE,
+        help=f"Base URL serving reggiellm-pi release.json (default: {DEFAULT_REGGIELLM_BASE})",
+    )
+    p_db.add_argument(
+        "--reggiellm-dir",
+        default=None,
+        help="Optional local reggiellm-pi package directory to stage instead of fetching from qdash",
+    )
+    p_db.add_argument(
+        "--no-local-reggiellm",
+        action="store_true",
+        help="Always fetch reggiellm-pi from qdash during docker build instead of staging ~/.pi/reggiellm-pi",
+    )
+    p_db.add_argument("--no-cache", action="store_true", help="Pass --no-cache to docker build")
+    p_db.add_argument("--dry-run", action="store_true", help="Stage context and print docker build command without running")
+    p_db.set_defaults(func=_cmd_docker_build)
 
     # list
     p_list = sub.add_parser("list", help="List available agent profiles and benchmark tasks")

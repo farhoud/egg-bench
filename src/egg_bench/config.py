@@ -16,6 +16,7 @@ from egg_bench.models import AgentProfile, TaskSpec
 VALID_SUITES = {"commit0", "terminal_bench", "mle_bench"}
 VALID_LAUNCH_MODES = {"print", "rpc"}
 VALID_USER_INPUT_POLICIES = {"auto", "cancel", "tty"}
+VALID_RUNTIMES = {"host", "docker"}
 
 _BRACE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^{}]*))?\}")
 _BARE_VAR_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
@@ -289,6 +290,25 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
 
     autonomous_directive = bool(doc.get("autonomous_directive", True))
 
+    runtime = str(doc.get("runtime", "host")).strip().lower()
+    if runtime not in VALID_RUNTIMES:
+        raise ValueError(
+            f"Invalid runtime '{runtime}' in {candidate}; expected one of {sorted(VALID_RUNTIMES)}"
+        )
+    docker_image = str(doc.get("docker_image", "egg-bench-agent:latest")).strip() or "egg-bench-agent:latest"
+    raw_net = doc.get("docker_network")
+    docker_network = str(raw_net).strip() if raw_net is not None and str(raw_net).strip() else None
+    raw_env_file = doc.get("env_file")
+    env_file = (
+        resolve_path_value(str(raw_env_file).strip(), base, vars_map)
+        if isinstance(raw_env_file, str) and raw_env_file.strip()
+        else None
+    )
+    raw_docker_env = doc.get("docker_env") or {}
+    if not isinstance(raw_docker_env, dict):
+        raise ValueError(f"docker_env must be a mapping in {candidate}")
+    docker_env = {str(k): expand_template(str(v), vars_map) for k, v in raw_docker_env.items()}
+
     return AgentProfile(
         name=name,
         description=str(doc.get("description", "")).strip(),
@@ -307,6 +327,11 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
         max_auto_continues=max_auto_continues,
         exclude_tools=exclude_tools,
         autonomous_directive=autonomous_directive,
+        runtime=runtime,
+        docker_image=docker_image,
+        docker_network=docker_network,
+        env_file=env_file,
+        docker_env=docker_env,
         subzero_yaml=subzero_yaml,
         prompt_prefix=str(doc.get("prompt_prefix", "")).strip(),
         source_path=str(candidate.resolve()),

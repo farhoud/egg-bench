@@ -19,6 +19,13 @@ import uuid
 import yaml
 
 from egg_bench.adapters.base import BenchmarkAdapter
+from egg_bench.docker_runtime import (
+    build_docker_pi_command,
+    dockerize_profile,
+    force_remove_container,
+    prepare_isolated_pi_agent_dir,
+    resolve_runtime_env,
+)
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, RunResult, TaskSpec
 from egg_bench.reporting import render_ab_markdown
 from egg_bench.telemetry import collect_telemetry
@@ -26,6 +33,7 @@ from egg_bench.telemetry import collect_telemetry
 _RUN_DIR_LOCK = threading.Lock()
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _VALID_USER_INPUT_POLICIES = {"auto", "cancel", "tty"}
+_VALID_RUNTIMES = {"host", "docker"}
 _INTERACTIVE_UI_METHODS = {"select", "confirm", "input", "editor"}
 
 AUTONOMOUS_DIRECTIVE_TEXT = (
@@ -55,6 +63,11 @@ def apply_parallelism_overrides(
     user_input_policy: str | None = None,
     max_auto_continues: int | None = None,
     exclude_tools: list[str] | None = None,
+    runtime: str | None = None,
+    docker_image: str | None = None,
+    docker_network: str | None = None,
+    env_file: str | None = None,
+    docker_env: dict[str, str] | None = None,
 ) -> AgentProfile:
     """Return a copy of `profile` with CLI overrides applied and validated."""
     if worker_parallel is not None:
@@ -76,6 +89,12 @@ def apply_parallelism_overrides(
     if max_auto_continues is not None:
         if isinstance(max_auto_continues, bool) or int(max_auto_continues) < 0:
             raise ValueError(f"max_auto_continues must be >= 0, got {max_auto_continues!r}")
+    if runtime is not None:
+        norm_rt = runtime.strip().lower()
+        if norm_rt not in _VALID_RUNTIMES:
+            raise ValueError(
+                f"runtime must be one of {sorted(_VALID_RUNTIMES)}, got {runtime!r}"
+            )
 
     updated = copy.deepcopy(profile)
     if model is not None and model.strip():
@@ -97,6 +116,19 @@ def apply_parallelism_overrides(
         updated.max_auto_continues = int(max_auto_continues)
     if exclude_tools is not None:
         updated.exclude_tools = [str(t).strip() for t in exclude_tools if str(t).strip()]
+    if runtime is not None:
+        updated.runtime = runtime.strip().lower()
+    if docker_image is not None and docker_image.strip():
+        updated.docker_image = docker_image.strip()
+    if docker_network is not None and docker_network.strip():
+        updated.docker_network = docker_network.strip()
+    if env_file is not None and str(env_file).strip():
+        updated.env_file = str(env_file).strip()
+    if docker_env:
+        merged_denv = dict(updated.docker_env or {})
+        for k, v in docker_env.items():
+            merged_denv[str(k)] = str(v)
+        updated.docker_env = merged_denv
     return updated
 
 
@@ -363,6 +395,7 @@ def run_pi_headless(
     user_input_policy: str = "auto",
     max_auto_continues: int = 5,
     stats_out: dict[str, object] | None = None,
+    container_name: str | None = None,
 ) -> tuple[int, bool, float]:
     """Run Pi headlessly in its own POSIX process group with hard process-group timeout.
 
@@ -502,6 +535,8 @@ def run_pi_headless(
                 if remaining <= 0:
                     timed_out = True
                     _kill_process_group(proc, grace_sec=5.0)
+                    if container_name:
+                        force_remove_container(container_name)
                     break
 
                 if mode == "rpc" and agent_end_event.is_set():
@@ -536,6 +571,10 @@ def run_pi_headless(
                         pass
             if proc.poll() is None:
                 _kill_process_group(proc, grace_sec=2.0)
+                if container_name:
+                    force_remove_container(container_name)
+            elif timed_out and container_name:
+                force_remove_container(container_name)
             if proc.stdout is not None and not proc.stdout.closed:
                 try:
                     proc.stdout.close()
@@ -610,14 +649,45 @@ def execute_single_run(
     try:
         full_prompt = compose_prompt(profile, task, prepared)
         effective_timeout = min(profile.timeout_sec, task.timeout_sec)
-        cmd = build_pi_command(profile, session_dir, full_prompt)
-        env = dict(os.environ)
-        env.update(profile.env)
         notes: list[str] = []
-
         exec_stats: dict[str, object] = {}
+
         if adapter.supports_host_pi():
-            write_subzero_config(prepared.workspace_dir, profile)
+            pi_agent_dir = run_dir / "pi-agent"
+            runtime = (profile.runtime or "host").strip().lower()
+            container_name: str | None = None
+
+            if runtime == "docker":
+                prepare_isolated_pi_agent_dir(pi_agent_dir, profile, runtime="docker")
+                docker_profile = dockerize_profile(profile)
+                write_subzero_config(prepared.workspace_dir, docker_profile)
+                runtime_env, forwarded_keys = resolve_runtime_env(
+                    profile,
+                    require_key=not dry_run,
+                )
+                cmd, env, container_name = build_docker_pi_command(
+                    profile=profile,
+                    task=task,
+                    run_id=run_id,
+                    workspace_dir=prepared.workspace_dir,
+                    session_dir=session_dir,
+                    pi_agent_dir=pi_agent_dir,
+                    prompt=full_prompt,
+                    docker_venv_dir=run_dir / "docker-venv",
+                    runtime_env=runtime_env,
+                    forwarded_keys=forwarded_keys,
+                )
+                notes.append(f"runtime=docker ({profile.docker_image})")
+            else:
+                prepare_isolated_pi_agent_dir(pi_agent_dir, profile, runtime="host")
+                write_subzero_config(prepared.workspace_dir, profile)
+                cmd = build_pi_command(profile, session_dir, full_prompt)
+                runtime_env, _ = resolve_runtime_env(profile, require_key=False)
+                env = dict(os.environ)
+                env.update(runtime_env)
+                env["PI_CODING_AGENT_DIR"] = str(pi_agent_dir)
+                notes.append("runtime=host (isolated pi-agent)")
+
             if dry_run:
                 exit_code, timed_out, wall_sec = 0, False, 0.0
                 notes.append("dry_run")
@@ -633,8 +703,10 @@ def execute_single_run(
                     user_input_policy=profile.user_input_policy,
                     max_auto_continues=profile.max_auto_continues,
                     stats_out=exec_stats,
+                    container_name=container_name,
                 )
         else:
+            cmd = build_pi_command(profile, session_dir, full_prompt)
             exec_info = adapter.execute_agent(
                 task,
                 prepared,

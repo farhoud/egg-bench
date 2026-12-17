@@ -29,6 +29,12 @@ class AgentProfile:
     max_auto_continues: int = 5
     exclude_tools: list[str] = field(default_factory=lambda: ["ask_user*"])
     autonomous_directive: bool = True
+    # Execution runtime: "docker" (isolated container) or "host"
+    runtime: str = "host"
+    docker_image: str = "egg-bench-agent:latest"
+    docker_network: str | None = None
+    env_file: str | None = None
+    docker_env: dict[str, str] = field(default_factory=dict)
     subzero_yaml: dict[str, Any] | None = None
     prompt_prefix: str = ""
     source_path: str | None = None

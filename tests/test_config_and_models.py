@@ -214,6 +214,8 @@ def test_no_hardcoded_personal_paths_in_repo() -> None:
     targets = [
         root / "README.md",
         root / "pyproject.toml",
+        root / ".env.example",
+        *(root / "docker").rglob("*"),
         *(root / "profiles").rglob("*.yaml"),
         *(root / "tasks").rglob("*.yaml"),
         *(root / "src").rglob("*.py"),

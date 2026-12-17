@@ -3,6 +3,8 @@ description: Lean egg-mind + subzero profile for closed-spec tasks (staged DAG, 
 model: qoherent/big-long-context
 thinking: high
 launch_mode: rpc
+runtime: docker
+docker_image: egg-bench-agent:latest
 no_extensions: false
 no_mcp: true
 extensions:
