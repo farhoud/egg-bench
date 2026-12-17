@@ -8,9 +8,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 from typing import Any
+from urllib.parse import urlparse
 
 from egg_bench.config import default_path_vars, repo_root
 from egg_bench.models import AgentProfile, TaskSpec
@@ -274,6 +276,43 @@ def _uses_egg_mind(profile: AgentProfile) -> bool:
     return any("egg-mind" in ext.replace("\\", "/") for ext in (profile.extensions or []))
 
 
+_DEFAULT_DOCKER_LOOKUP_HOSTS: tuple[str, ...] = ("reggiellm", "qdash", "mahdash")
+
+
+def resolve_docker_extra_hosts(runtime_env: dict[str, str] | None = None) -> list[str]:
+    """Resolve fleet short hostnames (e.g. `reggiellm`, `qdash`) via host DNS into `--add-host` flags.
+
+    Docker Desktop on macOS does not always inherit corporate/LAN DNS search domains
+    (e.g. `*.qoherent.internal`). Resolving on the host at launch time keeps images and configs
+    100% free of hardcoded IPs while letting containers reach internal gateways cleanly.
+    """
+    candidates: list[str] = list(_DEFAULT_DOCKER_LOOKUP_HOSTS)
+    env_map = runtime_env or {}
+    for url_key in ("QOHERENT_BASE_URL", "REGGIELLM_INSTALL_URL"):
+        raw_url = env_map.get(url_key) or os.environ.get(url_key, "")
+        if raw_url:
+            host = (urlparse(raw_url).hostname or "").strip()
+            if host and host not in candidates:
+                candidates.append(host)
+
+    flags: list[str] = []
+    seen: set[str] = set()
+    for host in candidates:
+        low = host.lower()
+        if low in seen or low in {"localhost", "host.docker.internal"}:
+            continue
+        if re.match(r"^\d+(?:\.\d+){3}$", low) or ":" in low:
+            continue
+        try:
+            ip = socket.gethostbyname(host)
+        except OSError:
+            continue
+        if ip and not ip.startswith("127."):
+            seen.add(low)
+            flags.append(f"--add-host={host}:{ip}")
+    return flags
+
+
 def _make_container_name(run_id: str) -> str:
     slug = _CONTAINER_SLUG_RE.sub("-", run_id).strip("-.")
     return f"egg-bench-{slug}"[:63]
@@ -312,6 +351,7 @@ def build_docker_pi_command(
         "--name",
         container_name,
         "--add-host=host.docker.internal:host-gateway",
+        *resolve_docker_extra_hosts(runtime_env),
         "-w",
         CONTAINER_WORKSPACE,
         "-v",
@@ -483,7 +523,7 @@ def stage_docker_build_context(
         src_file = egg_mind_dir / fname
         if src_file.is_file():
             shutil.copy2(src_file, egg_dst / fname)
-    for subdir in ("src", "extensions/pi", "skills"):
+    for subdir in ("src", "kernel", "extensions/pi", "skills"):
         src_sub = egg_mind_dir / subdir
         if src_sub.is_dir():
             shutil.copytree(
@@ -549,6 +589,7 @@ def build_docker_image(
             "build",
             "-t",
             image,
+            *resolve_docker_extra_hosts(),
             "--build-arg",
             f"PI_NPM_PACKAGE={pi_package}",
             "--build-arg",

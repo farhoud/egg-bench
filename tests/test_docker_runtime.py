@@ -24,6 +24,7 @@ from egg_bench.docker_runtime import (
     load_dotenv,
     parse_dotenv_text,
     prepare_isolated_pi_agent_dir,
+    resolve_docker_extra_hosts,
     resolve_runtime_env,
     stage_docker_build_context,
 )
@@ -185,6 +186,8 @@ def test_stage_docker_build_context_and_cli_dry_run(
 ) -> None:
     fake_egg = tmp_path / "egg-mind"
     (fake_egg / "src").mkdir(parents=True)
+    (fake_egg / "kernel").mkdir(parents=True)
+    (fake_egg / "kernel" / "egg_mind.egg").write_text("; kernel\n", encoding="utf-8")
     (fake_egg / "Cargo.toml").write_text('[package]\nname = "egg_mind"\nversion = "0.1.0"\n', encoding="utf-8")
     (fake_egg / "Cargo.lock").write_text("", encoding="utf-8")
     (fake_egg / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
@@ -213,6 +216,7 @@ def test_stage_docker_build_context_and_cli_dry_run(
     assert (staged / "Dockerfile").is_file()
     assert (staged / "entrypoint.sh").is_file()
     assert (staged / "egg-mind" / "Cargo.toml").is_file()
+    assert (staged / "egg-mind" / "kernel" / "egg_mind.egg").is_file()
     assert (staged / "egg-mind" / "extensions" / "pi" / "index.mjs").is_file()
     assert (staged / "egg-mind" / "skills" / "egg-mind-coordinator" / "SKILL.md").is_file()
     assert not (staged / "egg-mind" / "target").exists()
@@ -252,3 +256,24 @@ def test_execute_single_run_docker_dry_run_writes_isolated_artifacts(
     assert sz["skills"]["egg-mind-builder"] == f"{CONTAINER_EGG_MIND_DIR}/skills/egg-mind-builder"
     assert res.command[:4] == ["docker", "run", "--rm", "-i"]
     assert any("runtime=docker" in n for n in res.notes)
+
+
+def test_resolve_docker_extra_hosts_maps_host_dns_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_gethostbyname(name: str) -> str:
+        mapping = {
+            "reggiellm": "10.20.30.40",
+            "qdash": "10.20.30.40",
+            "custom-gw": "10.20.30.41",
+        }
+        if name in mapping:
+            return mapping[name]
+        raise OSError("unresolvable")
+
+    monkeypatch.setattr("egg_bench.docker_runtime.socket.gethostbyname", _fake_gethostbyname)
+    flags = resolve_docker_extra_hosts({"QOHERENT_BASE_URL": "http://custom-gw:4000/v1"})
+    assert "--add-host=reggiellm:10.20.30.40" in flags
+    assert "--add-host=qdash:10.20.30.40" in flags
+    assert "--add-host=custom-gw:10.20.30.41" in flags
+    assert not any("mahdash" in f for f in flags)

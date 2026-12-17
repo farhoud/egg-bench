@@ -3,14 +3,19 @@
 #   Stage 2: Node 22 + Python 3.12 + uv + self-contained Pi (/opt/egg-bench-pi) + reggiellm-pi + egg-mind + subzero
 # Zero host ~/.pi/agent files and zero API keys are ever baked into this image.
 
-FROM rust:1.86-alpine AS egg-mind-builder
+FROM rust:slim-bookworm AS egg-mind-builder
 
-RUN apk add --no-cache musl-dev
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
 WORKDIR /build/egg-mind
 COPY egg-mind/Cargo.toml egg-mind/Cargo.lock ./
 COPY egg-mind/src ./src
-RUN RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked 2>/dev/null \
-    || RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
+COPY egg-mind/kernel ./kernel
+RUN set -eu; \
+    TARGET="$(uname -m)-unknown-linux-musl"; \
+    rustup target add "${TARGET}"; \
+    cargo build --release --locked --target "${TARGET}" 2>/dev/null \
+        || cargo build --release --target "${TARGET}"; \
+    cp "target/${TARGET}/release/egg_mind" /build/egg_mind
 
 
 FROM ghcr.io/astral-sh/uv:0.6.14 AS uv-bin
@@ -51,8 +56,8 @@ RUN mkdir -p /opt/egg-bench-pi/bin && \
     chmod 755 /opt/egg-bench-pi/bin/pi && \
     ln -sf /opt/egg-bench-pi/bin/pi /usr/local/bin/pi
 
-# Install compiled Linux egg_mind binary, Pi extension, and role skills
-COPY --from=egg-mind-builder /build/egg-mind/target/release/egg_mind /usr/local/bin/egg_mind
+# Install compiled static Linux egg_mind binary, Pi extension, and role skills
+COPY --from=egg-mind-builder /build/egg_mind /usr/local/bin/egg_mind
 RUN chmod 755 /usr/local/bin/egg_mind
 
 COPY egg-mind/extensions/pi /opt/egg-mind/extensions/pi

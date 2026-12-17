@@ -27,6 +27,7 @@ from egg_bench.docker_runtime import (
     _uses_egg_mind,
     dockerize_profile,
     prepare_isolated_pi_agent_dir,
+    resolve_docker_extra_hosts,
     resolve_runtime_env,
 )
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
@@ -580,12 +581,15 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             overlay_dir=overlay_dir,
             image_tag=image_tag,
         )
+        tb_extra_run_args = list(task.raw.get("docker_run_args") or [])
+        tb_extra_run_args.extend(resolve_docker_extra_hosts(runtime_env))
+
         run_cmd = build_docker_run_cmd(
             image_tag=image_tag,
             container_name=container_name,
             session_dir=session_dir,
             workdir=workdir,
-            extra_run_args=list(task.raw.get("docker_run_args") or []),
+            extra_run_args=tb_extra_run_args,
             env=merged_non_secret,
             pi_agent_dir=pi_agent_dir,
             forwarded_keys=secret_forwarded,
