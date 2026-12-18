@@ -12,7 +12,8 @@ exclude_tools:
   - ask_user*
 user_input_policy: auto
 max_auto_continues: 5
-timeout_sec: 14400
+timeout_sec: 0
+idle_timeout_sec: 0
 extra_pi_args: []
 env: {}
 subzero_yaml: null

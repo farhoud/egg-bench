@@ -34,6 +34,7 @@ from egg_bench.runner import (
     execute_batch,
     execute_single_run,
     handle_extension_ui_request,
+    resolve_effective_timeout,
     run_pi_headless,
     should_auto_continue,
     write_subzero_config,
@@ -138,8 +139,21 @@ def test_apply_parallelism_overrides_and_validation() -> None:
     with pytest.raises(ValueError, match="model_parallel"):
         apply_parallelism_overrides(base, model_parallel_overrides={"m": 0})
 
+    # timeout_sec=0 (unlimited) and idle_timeout_sec>=0 are valid; negatives raise
+    unlimited = apply_parallelism_overrides(base, timeout_sec=0, idle_timeout_sec=3600)
+    assert unlimited.timeout_sec == 0
+    assert unlimited.idle_timeout_sec == 3600
+
     with pytest.raises(ValueError, match="timeout_sec"):
-        apply_parallelism_overrides(base, timeout_sec=0)
+        apply_parallelism_overrides(base, timeout_sec=-1)
+
+    with pytest.raises(ValueError, match="idle_timeout_sec"):
+        apply_parallelism_overrides(base, idle_timeout_sec=-5)
+
+    assert resolve_effective_timeout(0, 0) == 0
+    assert resolve_effective_timeout(0, 3600) == 3600
+    assert resolve_effective_timeout(7200, 0) == 7200
+    assert resolve_effective_timeout(7200, 3600) == 3600
 
 
 def test_write_subzero_config_caps_worker_parallel_and_merges_model_parallel(tmp_path: Path) -> None:
@@ -448,6 +462,73 @@ def test_run_pi_headless_kills_entire_process_group_on_timeout(tmp_path: Path) -
             break
         time.sleep(0.05)
     assert alive is False, f"Child sleep process {child_pid} survived process-group timeout kill!"
+
+
+def test_run_pi_headless_unlimited_and_idle_timeout_with_activity(tmp_path: Path) -> None:
+    # 1) timeout_sec=0 (unlimited wall clock) completes cleanly
+    quick_script = tmp_path / "quick.py"
+    quick_script.write_text("print('done', flush=True)\n", encoding="utf-8")
+    rc, timed_out, _ = run_pi_headless(
+        cmd=[sys.executable, str(quick_script)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=0,
+        idle_timeout_sec=0,
+        launch_mode="print",
+        prompt="",
+        log_path=tmp_path / "quick.log",
+    )
+    assert rc == 0
+    assert timed_out is False
+
+    # 2) timeout_sec=0 + idle_timeout_sec=1 kills a completely silent hung process
+    hang_script = tmp_path / "hang.py"
+    hang_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    stats: dict[str, object] = {}
+    rc, timed_out, wall_sec = run_pi_headless(
+        cmd=[sys.executable, str(hang_script)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=0,
+        idle_timeout_sec=1,
+        launch_mode="print",
+        prompt="",
+        log_path=tmp_path / "hang.log",
+        stats_out=stats,
+    )
+    assert timed_out is True
+    assert rc != 0
+    assert stats["timeout_reason"] == "idle_timeout"
+    assert wall_sec >= 0.9
+
+    # 3) Active file writes in activity_paths (simulating subzero worker logs) prevent false idle kill
+    act_dir = tmp_path / "worker_sessions"
+    act_dir.mkdir()
+    worker_script = tmp_path / "active_worker.py"
+    worker_script.write_text(
+        "import pathlib, time\n"
+        f"p = pathlib.Path({str(act_dir / 'worker.jsonl')!r})\n"
+        "for i in range(6):\n"
+        "    p.write_text(f'line {i}\\n', encoding='utf-8')\n"
+        "    time.sleep(0.3)\n",
+        encoding="utf-8",
+    )
+    stats_act: dict[str, object] = {}
+    rc, timed_out, _ = run_pi_headless(
+        cmd=[sys.executable, str(worker_script)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=0,
+        idle_timeout_sec=1,
+        activity_paths=[act_dir],
+        launch_mode="print",
+        prompt="",
+        log_path=tmp_path / "worker.log",
+        stats_out=stats_act,
+    )
+    assert rc == 0
+    assert timed_out is False
+    assert stats_act["timeout_reason"] is None
 
 
 def test_execute_single_run_and_batch_ordering(tmp_path: Path) -> None:

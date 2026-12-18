@@ -17,10 +17,12 @@ from egg_bench.adapters.terminal_bench import TerminalBenchAdapter
 from egg_bench.config import (
     VALID_RUNTIMES,
     VALID_SUITES,
+    format_duration_limit,
     list_profiles,
     list_tasks,
     load_profile,
     load_task,
+    parse_duration_sec,
     repo_root,
 )
 from egg_bench.docker_runtime import (
@@ -76,7 +78,16 @@ def parse_env_args(items: Sequence[str] | None) -> dict[str, str]:
 def _add_profile_override_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default=None, help="Override Pi model ID")
     parser.add_argument("--thinking", default=None, help="Override Pi thinking level")
-    parser.add_argument("--timeout", type=int, default=None, help="Override timeout in seconds")
+    parser.add_argument(
+        "--timeout",
+        default=None,
+        help="Wall-clock timeout (seconds or e.g. '48h', '3d', '0'/'none'/'unlimited')",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        default=None,
+        help="Abort if completely silent/stalled for this duration (e.g. '1h', '30m', '0'/'none' to disable)",
+    )
     parser.add_argument(
         "--runtime",
         choices=sorted(VALID_RUNTIMES),
@@ -166,7 +177,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         print("  (none)")
     else:
         for t in tasks:
-            print(f"  - {t.id:<40} timeout={t.timeout_sec}s — {t.description}")
+            print(f"  - {t.id:<40} timeout={format_duration_limit(t.timeout_sec):<10} — {t.description}")
     return 0
 
 
@@ -176,13 +187,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
     profile = load_profile(args.profile, root=root)
     mp_overrides = parse_model_parallel_args(args.model_parallel)
     docker_env_overrides = parse_env_args(args.docker_env)
+    parsed_timeout = (
+        parse_duration_sec(args.timeout, field_name="--timeout")
+        if args.timeout is not None
+        else None
+    )
+    parsed_idle_timeout = (
+        parse_duration_sec(args.idle_timeout, field_name="--idle-timeout")
+        if args.idle_timeout is not None
+        else None
+    )
     profile = apply_parallelism_overrides(
         profile,
         worker_parallel=args.worker_parallel,
         model_parallel_overrides=mp_overrides or None,
         model=args.model,
         thinking=args.thinking,
-        timeout_sec=args.timeout,
+        timeout_sec=parsed_timeout,
+        idle_timeout_sec=parsed_idle_timeout,
         user_input_policy=args.user_input_policy,
         max_auto_continues=args.max_auto_continues,
         runtime=args.runtime,
@@ -191,9 +213,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         env_file=args.env_file,
         docker_env=docker_env_overrides or None,
     )
-    if args.timeout is not None:
+    if parsed_timeout is not None:
         task = copy.deepcopy(task)
-        task.timeout_sec = args.timeout
+        task.timeout_sec = parsed_timeout
 
     runs_root = (args.runs_dir or (root / "runs")).expanduser().resolve()
     result = execute_single_run(task, profile, runs_root, dry_run=args.dry_run)
@@ -224,12 +246,22 @@ def _cmd_ab(args: argparse.Namespace) -> int:
 
     mp_overrides = parse_model_parallel_args(args.model_parallel)
     docker_env_overrides = parse_env_args(args.docker_env)
+    parsed_timeout = (
+        parse_duration_sec(args.timeout, field_name="--timeout")
+        if args.timeout is not None
+        else None
+    )
+    parsed_idle_timeout = (
+        parse_duration_sec(args.idle_timeout, field_name="--idle-timeout")
+        if args.idle_timeout is not None
+        else None
+    )
     tasks = []
     for tid in deduped_task_ids:
         t = load_task(tid, root=root)
-        if args.timeout is not None:
+        if parsed_timeout is not None:
             t = copy.deepcopy(t)
-            t.timeout_sec = args.timeout
+            t.timeout_sec = parsed_timeout
         tasks.append(t)
 
     profiles = []
@@ -241,7 +273,8 @@ def _cmd_ab(args: argparse.Namespace) -> int:
             model_parallel_overrides=mp_overrides or None,
             model=args.model,
             thinking=args.thinking,
-            timeout_sec=args.timeout,
+            timeout_sec=parsed_timeout,
+            idle_timeout_sec=parsed_idle_timeout,
             user_input_policy=args.user_input_policy,
             max_auto_continues=args.max_auto_continues,
             runtime=args.runtime,

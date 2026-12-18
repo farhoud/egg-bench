@@ -20,6 +20,9 @@ VALID_RUNTIMES = {"host", "docker"}
 
 _BRACE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)([^{}]*))?\}")
 _BARE_VAR_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([smhdw])", re.IGNORECASE)
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_UNLIMITED_TOKENS = {"0", "none", "off", "unlimited", "infinite", "inf", "no"}
 _PATH_ENV_SUFFIXES = ("_BIN", "_DIR", "_PATH", "_EXT", "_ROOT")
 _SUBZERO_EXT_CANDIDATES = (
     Path("dist-pi-package/dist/pi-extension.js"),
@@ -27,6 +30,70 @@ _SUBZERO_EXT_CANDIDATES = (
     Path("dist/pi-extension.js"),
     Path("pi-extension.js"),
 )
+
+
+def parse_duration_sec(value: Any, *, field_name: str = "timeout_sec") -> int:
+    """Parse seconds or human durations (`30s`, `45m`, `4h`, `3d`, `1d12h`, `0`, `none`, `unlimited`).
+
+    Returns `0` for unlimited / disabled. Raises `ValueError` for negative or malformed values.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} cannot be a boolean, got {value!r}")
+    if isinstance(value, (int, float)):
+        if value < 0:
+            raise ValueError(f"{field_name} must be >= 0 (0 = unlimited), got {value!r}")
+        return int(round(value))
+
+    text = str(value).strip()
+    if not text:
+        return 0
+    low = text.lower()
+    if low in _UNLIMITED_TOKENS:
+        return 0
+
+    try:
+        num = float(text)
+    except ValueError:
+        num = None
+    if num is not None:
+        if num < 0:
+            raise ValueError(f"{field_name} must be >= 0 (0 = unlimited), got {value!r}")
+        return int(round(num))
+
+    pos = 0
+    total = 0.0
+    matched = False
+    for match in _DURATION_PART_RE.finditer(text):
+        gap = text[pos:match.start()].strip()
+        if gap:
+            raise ValueError(
+                f"Invalid {field_name} {value!r}; expected seconds, '0'/'none'/'unlimited', or e.g. '30m', '48h', '3d'"
+            )
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        total += amount * _DURATION_UNITS[unit]
+        pos = match.end()
+        matched = True
+    if not matched or text[pos:].strip():
+        raise ValueError(
+            f"Invalid {field_name} {value!r}; expected seconds, '0'/'none'/'unlimited', or e.g. '30m', '48h', '3d'"
+        )
+    return int(round(total))
+
+
+def format_duration_limit(seconds: int) -> str:
+    """Render a timeout setting cleanly for CLI listings (`unlimited` for 0)."""
+    if seconds <= 0:
+        return "unlimited"
+    if seconds % 86400 == 0:
+        return f"{seconds // 86400}d"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
 
 
 def repo_root() -> Path:
@@ -235,9 +302,11 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
     if launch_mode not in VALID_LAUNCH_MODES:
         raise ValueError(f"Invalid launch_mode '{launch_mode}' in {candidate}; expected one of {sorted(VALID_LAUNCH_MODES)}")
 
-    timeout_sec = int(doc.get("timeout_sec", 14400))
-    if timeout_sec <= 0:
-        raise ValueError(f"timeout_sec must be > 0 in {candidate}")
+    timeout_sec = parse_duration_sec(doc.get("timeout_sec", 0), field_name=f"timeout_sec in {candidate}")
+    idle_timeout_sec = parse_duration_sec(
+        doc.get("idle_timeout_sec", 0),
+        field_name=f"idle_timeout_sec in {candidate}",
+    )
 
     worker_parallel = doc.get("worker_parallel")
     if worker_parallel is not None:
@@ -319,6 +388,7 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
         no_mcp=bool(doc.get("no_mcp", True)),
         extensions=extensions,
         timeout_sec=timeout_sec,
+        idle_timeout_sec=idle_timeout_sec,
         extra_pi_args=extra_pi_args,
         env=env,
         model_parallel=model_parallel,
@@ -362,9 +432,7 @@ def load_task(id_or_path: str, root: Path | None = None) -> TaskSpec:
     if not prompt:
         raise ValueError(f"Task YAML missing non-empty 'prompt': {candidate}")
 
-    timeout_sec = int(doc.get("timeout_sec", 14400))
-    if timeout_sec <= 0:
-        raise ValueError(f"timeout_sec must be > 0 in {candidate}")
+    timeout_sec = parse_duration_sec(doc.get("timeout_sec", 0), field_name=f"timeout_sec in {candidate}")
 
     # Expand ~/${VAR:-default} and resolve relative paths on common path fields
     vars_map = default_path_vars(base)

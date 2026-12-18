@@ -17,7 +17,8 @@ class AgentProfile:
     no_extensions: bool = False
     no_mcp: bool = True
     extensions: list[str] = field(default_factory=list)
-    timeout_sec: int = 14400
+    timeout_sec: int = 0  # 0 = unlimited wall-clock time
+    idle_timeout_sec: int = 0  # 0 = disabled; >0 kills after N seconds of zero activity
     extra_pi_args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     # Optional per-model concurrency limits written to `.agents/subzero.yaml` under `models.parallel`
@@ -49,7 +50,7 @@ class TaskSpec:
     suite: str  # "commit0" | "terminal_bench" | "mle_bench"
     description: str
     prompt: str
-    timeout_sec: int = 14400
+    timeout_sec: int = 0  # 0 = unlimited wall-clock time
     raw: dict[str, Any] = field(default_factory=dict)
     source_path: str | None = None
 

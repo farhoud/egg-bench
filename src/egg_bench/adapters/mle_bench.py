@@ -967,7 +967,7 @@ class MleBenchAdapter(BenchmarkAdapter):
         public_subdir: str = "public",
         private_subdir: str = "private",
         description: str | None = None,
-        timeout_sec: int = 10800,
+        timeout_sec: int = 0,
         python_version: str = "3.12",
         dependencies: Sequence[str] | None = None,
         output_dir: Path | None = None,

@@ -24,7 +24,7 @@ dependencies:
   - scipy
   - pyyaml
   - pytest
-timeout_sec: 10800
+timeout_sec: 0
 prompt: |
   Solve the tabular ML competition described in `description.md` using the data in `data/` (`train.csv`, `test.csv`, `sample_submission.csv`).
   Produce a valid, leak-free `submission.csv` at the workspace root matching `sample_submission.csv`'s exact IDs, column names, and row count with zero NaNs.

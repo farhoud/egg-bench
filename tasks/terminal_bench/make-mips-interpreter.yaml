@@ -10,7 +10,7 @@ tests_subdir: tests
 test_script: run-tests.sh
 docker_build_args: {}
 docker_run_args: []
-timeout_sec: 14400
+timeout_sec: 0
 prompt: |
   Build a complete MIPS ELF interpreter (`vm.js`) in `/app` that loads and executes the provided MIPS Doom ELF binary, implementing ELF parsing, MIPS ISA instructions, memory model, syscalls, and file I/O until Doom boots and renders its initial frame.
   Verify thoroughly with incremental unit tests for ELF loading, instruction groups, syscalls, and end-to-end execution.

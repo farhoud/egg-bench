@@ -53,6 +53,17 @@ _QUESTION_PAUSE_PATTERNS = (
 )
 
 
+def resolve_effective_timeout(profile_timeout: int, task_timeout: int) -> int:
+    """Combine profile and task wall-clock timeouts (`0` means unlimited)."""
+    p = max(0, int(profile_timeout))
+    t = max(0, int(task_timeout))
+    if p == 0:
+        return t
+    if t == 0:
+        return p
+    return min(p, t)
+
+
 def apply_parallelism_overrides(
     profile: AgentProfile,
     worker_parallel: int | None = None,
@@ -60,6 +71,7 @@ def apply_parallelism_overrides(
     model: str | None = None,
     thinking: str | None = None,
     timeout_sec: int | None = None,
+    idle_timeout_sec: int | None = None,
     user_input_policy: str | None = None,
     max_auto_continues: int | None = None,
     exclude_tools: list[str] | None = None,
@@ -78,8 +90,11 @@ def apply_parallelism_overrides(
             if isinstance(v, bool) or int(v) < 1:
                 raise ValueError(f"model_parallel[{k!r}] must be >= 1, got {v!r}")
     if timeout_sec is not None:
-        if isinstance(timeout_sec, bool) or int(timeout_sec) < 1:
-            raise ValueError(f"timeout_sec must be >= 1, got {timeout_sec!r}")
+        if isinstance(timeout_sec, bool) or int(timeout_sec) < 0:
+            raise ValueError(f"timeout_sec must be >= 0 (0 = unlimited), got {timeout_sec!r}")
+    if idle_timeout_sec is not None:
+        if isinstance(idle_timeout_sec, bool) or int(idle_timeout_sec) < 0:
+            raise ValueError(f"idle_timeout_sec must be >= 0 (0 = disabled), got {idle_timeout_sec!r}")
     if user_input_policy is not None:
         norm_policy = user_input_policy.strip().lower()
         if norm_policy not in _VALID_USER_INPUT_POLICIES:
@@ -103,6 +118,8 @@ def apply_parallelism_overrides(
         updated.thinking = thinking.strip()
     if timeout_sec is not None:
         updated.timeout_sec = int(timeout_sec)
+    if idle_timeout_sec is not None:
+        updated.idle_timeout_sec = int(idle_timeout_sec)
     if worker_parallel is not None:
         updated.worker_parallel = int(worker_parallel)
     if model_parallel_overrides:
@@ -383,6 +400,29 @@ def _kill_process_group(proc: subprocess.Popen[bytes], grace_sec: float = 5.0) -
         pass
 
 
+def _latest_path_mtime(paths: list[Path] | None) -> float:
+    """Return the newest modification timestamp (epoch seconds) across any existing files/dirs."""
+    latest = 0.0
+    for root in (paths or []):
+        try:
+            if not root.exists():
+                continue
+            st = root.stat()
+            if st.st_mtime > latest:
+                latest = st.st_mtime
+            if root.is_dir():
+                for child in root.rglob("*"):
+                    try:
+                        cst = child.stat()
+                        if cst.st_mtime > latest:
+                            latest = cst.st_mtime
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return latest
+
+
 def run_pi_headless(
     cmd: list[str],
     cwd: Path,
@@ -396,19 +436,26 @@ def run_pi_headless(
     max_auto_continues: int = 5,
     stats_out: dict[str, object] | None = None,
     container_name: str | None = None,
+    idle_timeout_sec: int = 0,
+    activity_paths: list[Path] | None = None,
 ) -> tuple[int, bool, float]:
-    """Run Pi headlessly in its own POSIX process group with hard process-group timeout.
+    """Run Pi headlessly in its own POSIX process group with optional wall-clock and idle timeouts.
 
-    In `rpc` mode, also intercepts `extension_ui_request` events according to
-    `user_input_policy` (`auto` | `cancel` | `tty`) and applies bounded, symmetric
-    `max_auto_continues` on transient errors or premature confirmation questions.
+    - `timeout_sec <= 0`: unlimited wall-clock time (ideal for slow multi-day local models).
+    - `idle_timeout_sec > 0`: aborts if both Pi stdout AND `activity_paths` (session logs,
+      subzero worker logs, `.egg-memory`) are completely silent for `idle_timeout_sec` seconds.
+    - In `rpc` mode, intercepts `extension_ui_request` events according to `user_input_policy`
+      (`auto` | `cancel` | `tty`) and applies bounded, symmetric `max_auto_continues`.
     """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     mode = launch_mode.strip().lower()
     stdin_pipe = subprocess.PIPE if mode == "rpc" else subprocess.DEVNULL
 
     start_ts = time.monotonic()
+    last_output_ts = start_ts
+    activity_lock = threading.Lock()
     timed_out = False
+    timeout_reason: str | None = None
     agent_end_event = threading.Event()
     stopped_after_agent_end = False
     stdin_lock = threading.Lock()
@@ -419,6 +466,9 @@ def run_pi_headless(
     auto_continue_reasons: list[str] = []
     last_stop_reason: str | None = None
     last_assistant_text = ""
+
+    wall_limit = float(timeout_sec) if timeout_sec and timeout_sec > 0 else None
+    idle_limit = float(idle_timeout_sec) if idle_timeout_sec and idle_timeout_sec > 0 else None
 
     with log_path.open("wb") as log_file:
         proc = subprocess.Popen(
@@ -446,10 +496,12 @@ def run_pi_headless(
                     return False
 
         def _stream_output() -> None:
-            nonlocal ui_requests_handled, auto_continues_used, last_stop_reason, last_assistant_text
+            nonlocal ui_requests_handled, auto_continues_used, last_stop_reason, last_assistant_text, last_output_ts
             assert proc.stdout is not None
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
+                    with activity_lock:
+                        last_output_ts = time.monotonic()
                     log_file.write(raw_line)
                     log_file.flush()
                     if mode != "rpc" or agent_end_event.is_set():
@@ -530,14 +582,38 @@ def run_pi_headless(
                 if proc.poll() is not None:
                     break
 
-                elapsed = time.monotonic() - start_ts
-                remaining = float(timeout_sec) - elapsed
-                if remaining <= 0:
+                now = time.monotonic()
+                remaining_wall: float | None = (
+                    wall_limit - (now - start_ts) if wall_limit is not None else None
+                )
+                if remaining_wall is not None and remaining_wall <= 0:
                     timed_out = True
+                    timeout_reason = "wall_timeout"
                     _kill_process_group(proc, grace_sec=5.0)
                     if container_name:
                         force_remove_container(container_name)
                     break
+
+                remaining_idle: float | None = None
+                if idle_limit is not None:
+                    with activity_lock:
+                        idle_elapsed = now - last_output_ts
+                    if idle_elapsed >= idle_limit:
+                        # Double-check worker/session file mtimes so active subzero workers never false-trigger
+                        latest_fs = _latest_path_mtime(activity_paths)
+                        fs_idle = (time.time() - latest_fs) if latest_fs > 0 else idle_elapsed
+                        if fs_idle >= idle_limit:
+                            timed_out = True
+                            timeout_reason = "idle_timeout"
+                            _kill_process_group(proc, grace_sec=5.0)
+                            if container_name:
+                                force_remove_container(container_name)
+                            break
+                        with activity_lock:
+                            last_output_ts = now - max(0.0, fs_idle)
+                        remaining_idle = max(0.05, idle_limit - max(0.0, fs_idle))
+                    else:
+                        remaining_idle = idle_limit - idle_elapsed
 
                 if mode == "rpc" and agent_end_event.is_set():
                     with stdin_lock:
@@ -546,7 +622,7 @@ def run_pi_headless(
                                 proc.stdin.close()
                             except OSError:
                                 pass
-                    grace = min(5.0, max(0.5, remaining))
+                    grace = 5.0 if remaining_wall is None else min(5.0, max(0.5, remaining_wall))
                     try:
                         proc.wait(timeout=grace)
                     except subprocess.TimeoutExpired:
@@ -554,7 +630,12 @@ def run_pi_headless(
                         _kill_process_group(proc, grace_sec=2.0)
                     break
 
-                step = min(0.1, remaining)
+                candidates = [0.1]
+                if remaining_wall is not None:
+                    candidates.append(max(0.01, remaining_wall))
+                if remaining_idle is not None:
+                    candidates.append(max(0.01, remaining_idle))
+                step = min(candidates)
                 if mode == "rpc":
                     agent_end_event.wait(timeout=step)
                 else:
@@ -596,6 +677,7 @@ def run_pi_headless(
         stats_out["ui_requests"] = ui_request_log
         stats_out["auto_continues_used"] = auto_continues_used
         stats_out["auto_continue_reasons"] = auto_continue_reasons
+        stats_out["timeout_reason"] = timeout_reason
 
     return exit_code, timed_out, wall_sec
 
@@ -648,7 +730,7 @@ def execute_single_run(
 
     try:
         full_prompt = compose_prompt(profile, task, prepared)
-        effective_timeout = min(profile.timeout_sec, task.timeout_sec)
+        effective_timeout = resolve_effective_timeout(profile.timeout_sec, task.timeout_sec)
         notes: list[str] = []
         exec_stats: dict[str, object] = {}
 
@@ -692,6 +774,11 @@ def execute_single_run(
                 exit_code, timed_out, wall_sec = 0, False, 0.0
                 notes.append("dry_run")
             else:
+                activity_paths = [
+                    session_dir,
+                    prepared.workspace_dir / ".agents" / "subzero" / "sessions",
+                    prepared.workspace_dir / ".egg-memory",
+                ]
                 exit_code, timed_out, wall_sec = run_pi_headless(
                     cmd=cmd,
                     cwd=prepared.workspace_dir,
@@ -704,6 +791,8 @@ def execute_single_run(
                     max_auto_continues=profile.max_auto_continues,
                     stats_out=exec_stats,
                     container_name=container_name,
+                    idle_timeout_sec=profile.idle_timeout_sec,
+                    activity_paths=activity_paths,
                 )
         else:
             cmd = build_pi_command(profile, session_dir, full_prompt)
@@ -725,10 +814,19 @@ def execute_single_run(
                 exec_stats["auto_continues_used"] = exec_info["auto_continues_used"]
             if "auto_continue_reasons" in exec_info:
                 exec_stats["auto_continue_reasons"] = exec_info["auto_continue_reasons"]
+            if "timeout_reason" in exec_info:
+                exec_stats["timeout_reason"] = exec_info["timeout_reason"]
             if "notes" in exec_info and exec_info["notes"]:
                 notes.extend(str(n) for n in exec_info["notes"])
             if dry_run and "dry_run" not in notes:
                 notes.append("dry_run")
+
+        if timed_out:
+            t_reason = exec_stats.get("timeout_reason")
+            if t_reason == "idle_timeout":
+                notes.append(f"idle_timeout={profile.idle_timeout_sec}s")
+            elif effective_timeout > 0:
+                notes.append(f"wall_timeout={effective_timeout}s")
 
         ui_requests_handled = int(exec_stats.get("ui_requests_handled", 0) or 0)
         auto_continues_used = int(exec_stats.get("auto_continues_used", 0) or 0)

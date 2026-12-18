@@ -15,7 +15,7 @@ pytest_args: ["-q", "--tb=short"]
 hypothesis_seeds: [101]
 mypy_target: tinydb
 exclude_stub_files: []
-timeout_sec: 10800
+timeout_sec: 0
 prompt: |
   Implement the `tinydb/` library from scratch according to its module docstrings and type annotations so the official `tests/` suite passes under `.venv/bin/pytest` (or `${SUBZERO_PROJECT_ROOT:-.}/.venv/bin/pytest` inside worktrees).
   Rules:

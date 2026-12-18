@@ -758,6 +758,8 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             user_input_policy=profile.user_input_policy,
             max_auto_continues=profile.max_auto_continues,
             stats_out=exec_stats,
+            idle_timeout_sec=profile.idle_timeout_sec,
+            activity_paths=[session_dir],
         )
         if timed_out:
             subprocess.run(
@@ -817,6 +819,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             "ui_requests_handled": int(exec_stats.get("ui_requests_handled", 0) or 0),
             "auto_continues_used": int(exec_stats.get("auto_continues_used", 0) or 0),
             "auto_continue_reasons": list(exec_stats.get("auto_continue_reasons") or []),
+            "timeout_reason": exec_stats.get("timeout_reason"),
             "notes": [f"tb_overlay_runtime={agent_image}"],
         }
 
@@ -1157,12 +1160,10 @@ class TerminalBenchAdapter(BenchmarkAdapter):
                     test_script = script_candidate
                     break
 
-        timeout_raw = (
-            meta.get("max_agent_timeout_sec")
-            or meta.get("timeout_sec")
-            or 14400
-        )
-        timeout_sec = max(1, int(float(timeout_raw)))
+        timeout_raw = meta.get("max_agent_timeout_sec")
+        if timeout_raw is None:
+            timeout_raw = meta.get("timeout_sec", 0)
+        timeout_sec = max(0, int(float(timeout_raw)))
 
         first_line = prompt.splitlines()[0].strip()[:120]
         description = str(meta.get("description") or "").strip()

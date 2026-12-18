@@ -12,10 +12,12 @@ from egg_bench.config import (
     VALID_SUITES,
     default_path_vars,
     expand_template,
+    format_duration_limit,
     list_profiles,
     list_tasks,
     load_profile,
     load_task,
+    parse_duration_sec,
     repo_root,
 )
 from egg_bench.models import GradeResult, SessionStats, TelemetrySummary, TokenUsage
@@ -31,7 +33,8 @@ def test_all_shipped_profiles_load_and_validate() -> None:
     for profile in profiles:
         assert profile.name
         assert profile.launch_mode in VALID_LAUNCH_MODES
-        assert profile.timeout_sec > 0
+        assert profile.timeout_sec >= 0
+        assert profile.idle_timeout_sec >= 0
         if profile.worker_parallel is not None:
             assert profile.worker_parallel >= 1
         for k, v in profile.model_parallel.items():
@@ -72,7 +75,7 @@ def test_all_shipped_tasks_load_and_validate() -> None:
     for task in tasks:
         assert task.suite in VALID_SUITES
         assert task.prompt.strip()
-        assert task.timeout_sec > 0
+        assert task.timeout_sec >= 0
         reloaded = load_task(task.id, root=root)
         assert reloaded.id == task.id
         assert reloaded.suite == task.suite
@@ -229,3 +232,33 @@ def test_no_hardcoded_personal_paths_in_repo() -> None:
             if "/Users/" in line or "/home/" in line:
                 offenders.append(f"{path.relative_to(root)}:{lineno}: {line.strip()}")
     assert not offenders, "Hardcoded personal paths found:\n" + "\n".join(offenders)
+
+
+def test_parse_duration_sec_and_formatting() -> None:
+    assert parse_duration_sec(0) == 0
+    assert parse_duration_sec("0") == 0
+    assert parse_duration_sec("none") == 0
+    assert parse_duration_sec("unlimited") == 0
+    assert parse_duration_sec("off") == 0
+    assert parse_duration_sec(None) == 0
+    assert parse_duration_sec("3600") == 3600
+    assert parse_duration_sec("30s") == 30
+    assert parse_duration_sec("45m") == 2700
+    assert parse_duration_sec("48h") == 172800
+    assert parse_duration_sec("3d") == 259200
+    assert parse_duration_sec("1w") == 604800
+    assert parse_duration_sec("1d12h") == 129600
+    assert parse_duration_sec("2h30m") == 9000
+
+    assert format_duration_limit(0) == "unlimited"
+    assert format_duration_limit(259200) == "3d"
+    assert format_duration_limit(7200) == "2h"
+    assert format_duration_limit(1800) == "30m"
+    assert format_duration_limit(45) == "45s"
+
+    with pytest.raises(ValueError, match=">= 0"):
+        parse_duration_sec(-1)
+    with pytest.raises(ValueError, match="Invalid"):
+        parse_duration_sec("3x")
+    with pytest.raises(ValueError, match="boolean"):
+        parse_duration_sec(True)

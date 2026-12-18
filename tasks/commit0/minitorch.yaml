@@ -23,7 +23,7 @@ mypy_target: minitorch
 exclude_stub_files:
   - cuda_ops.py
   - cuda_conv.py
-timeout_sec: 14400
+timeout_sec: 0
 prompt: |
   Implement the `minitorch/` library from scratch according to its module docstrings, strict mypy types (`setup.cfg`), and `spec.pdf.bz2` so the official `tests/` suite passes under `.venv/bin/pytest` (or `${SUBZERO_PROJECT_ROOT:-.}/.venv/bin/pytest` inside worktrees).
   Rules:

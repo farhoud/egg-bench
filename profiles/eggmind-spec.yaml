@@ -10,7 +10,8 @@ no_mcp: true
 extensions:
   - ${EGG_MIND_DIR}/extensions/pi/index.mjs
   - ${SUBZERO_EXT}
-timeout_sec: 14400
+timeout_sec: 0
+idle_timeout_sec: 0
 exclude_tools:
   - ask_user*
 user_input_policy: auto
