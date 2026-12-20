@@ -11,9 +11,14 @@ mkdir -p "${HOME}/.agents" "${HOME}/.cache"
 
 export PATH="${HOME}/.local/bin:${HOME}/.pi/agent/bin:${PATH}"
 
-# Ensure subzero global named_extensions (`egg-mind`) is available under the active $HOME
-if [ ! -f "${HOME}/.agents/subzero.yaml" ] && [ -f /etc/egg-bench/subzero-global.yaml ]; then
-    cp /etc/egg-bench/subzero-global.yaml "${HOME}/.agents/subzero.yaml"
+if [ "${EGG_BENCH_ISOLATE_VANILLA:-0}" = "1" ]; then
+    unset EGG_MIND_DIR EGG_MIND_BIN SUBZERO_EXT || true
+    rm -f "${HOME}/.agents/subzero.yaml" /root/.agents/subzero.yaml 2>/dev/null || true
+else
+    # Ensure subzero global named_extensions (`egg-mind`) is available under the active $HOME
+    if [ ! -f "${HOME}/.agents/subzero.yaml" ] && [ -f /etc/egg-bench/subzero-global.yaml ]; then
+        cp /etc/egg-bench/subzero-global.yaml "${HOME}/.agents/subzero.yaml"
+    fi
 fi
 
 # Ensure UV_CACHE_DIR is writable (handles Linux non-root UIDs against root-owned named volumes)
@@ -43,6 +48,20 @@ if [ ! -f /opt/reggiellm-pi/package.json ] \
     else
         echo "[egg-bench] Warning: runtime reggiellm-pi install from ${install_url} failed." >&2
     fi
+fi
+
+# Ensure subzero children spawned with `-ne` also load reggiellm-pi when installed
+if [ "${EGG_BENCH_ISOLATE_VANILLA:-0}" != "1" ] \
+   && [ -f /opt/reggiellm-pi/index.ts ] && [ -f "${HOME}/.agents/subzero.yaml" ] \
+   && ! grep -q '/opt/reggiellm-pi/index.ts' "${HOME}/.agents/subzero.yaml"; then
+    cat > "${HOME}/.agents/subzero.yaml" <<'EOF'
+hosts:
+  pi:
+    extensions:
+      - /opt/reggiellm-pi/index.ts
+    named_extensions:
+      egg-mind: /opt/egg-mind/extensions/pi/index.mjs
+EOF
 fi
 
 # Bootstrap native Linux Python `.venv` inside the container (mounted separately from host `.venv`

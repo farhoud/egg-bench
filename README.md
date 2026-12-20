@@ -39,12 +39,27 @@ uv run egg-bench run --task commit0/minitorch --profile vanilla --runtime host
 # Grade an existing workspace directly (e.g. a completed Commit0 branch)
 uv run egg-bench grade --task commit0/minitorch --workspace ../minitorch-commit0
 
-# Import a Terminal-Bench task folder or MLE-bench prepared directory
+# Prepare an MLE-bench competition automatically (uses mlebench CLI or Kaggle API + deterministic split)
+uv run egg-bench prepare-mle mle_bench/spaceship-titanic
+# Or prepare from a browser-downloaded Kaggle zip (no API key needed) / offline synthetic data
+uv run egg-bench prepare-mle mle_bench/spaceship-titanic --from-zip /path/to/spaceship-titanic.zip
+uv run egg-bench prepare-mle mle_bench/spaceship-titanic --source synthetic
+
+# Import a Terminal-Bench task folder or existing MLE-bench prepared directory
 uv run egg-bench import-tb /path/to/terminal-bench/tasks/make-mips-interpreter
 uv run egg-bench import-mle /path/to/mle-bench/data/spaceship-titanic --metric accuracy --direction max --bronze 0.78 --silver 0.80 --gold 0.81
 
 # Regenerate a side-by-side Markdown/JSON scorecard for any completed runs
 uv run egg-bench report runs/<run_id_a> runs/<run_id_b>
+
+# Validate an egg-mind feature branch without touching your working tree and compare against the last run
+uv run egg-bench run --task commit0/tinydb --profile eggmind-spec --egg-mind-ref feat/lean-build-to-spec --compare-to latest --fail-on-regression
+
+# Or compare two egg-mind branches head-to-head on the same profile
+uv run egg-bench ab --task commit0/tinydb --profiles eggmind-spec --egg-mind-refs main feat/lean-build-to-spec
+
+# Compare any two completed runs with explicit regression detection & percentage deltas
+uv run egg-bench compare runs/<baseline_run> runs/<candidate_run> --fail-on-regression
 ```
 
 ## Isolated Docker Architecture
@@ -67,6 +82,7 @@ All shipped profiles and tasks use relative paths and POSIX `${VAR:-default}` te
 | `SUBZERO_DIR` | `../subzero` (relative to `egg-bench`) | Path to `subzero` checkout |
 | `SUBZERO_EXT` | Auto-discovered under `$SUBZERO_DIR` (`dist-pi-package/dist/pi-extension.js`, `spike-with-sigil/dist-pi-package/dist/pi-extension.js`, or `dist/pi-extension.js`) | Exact path to Subzero's Pi extension entrypoint |
 | `MINITORCH_MIRROR` | `../minitorch-commit0` (falls back to cloning `repo_url` if absent) | Optional offline git mirror for `commit0/minitorch` |
+| `MLE_BENCH_DATA_DIR` | `.cache/mle-bench` (gitignored, relative to `egg-bench`) | Local cache directory for auto-prepared MLE-bench datasets |
 | `EGG_BENCH_ROOT` | Auto-detected from package install location | Override root directory for `profiles/` and `tasks/` |
 
 ## Key Guardrails Built In
@@ -80,7 +96,7 @@ All shipped profiles and tasks use relative paths and POSIX `${VAR:-default}` te
 
 ```text
 egg-bench/
-├── profiles/                   # Agent arm configs (vanilla, eggmind, eggmind-spec)
+├── profiles/                   # Agent arm configs (vanilla, eggmind, eggmind-spec, eggmind-spec-matched)
 ├── tasks/
 │   ├── commit0/                # minitorch, simpy, tinydb, parsel
 │   ├── terminal_bench/         # Terminal-Bench 2.0 / Harbor task specs

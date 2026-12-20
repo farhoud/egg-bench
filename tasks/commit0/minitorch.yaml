@@ -25,7 +25,7 @@ exclude_stub_files:
   - cuda_conv.py
 timeout_sec: 0
 prompt: |
-  Implement the `minitorch/` library from scratch according to its module docstrings, strict mypy types (`setup.cfg`), and `spec.pdf.bz2` so the official `tests/` suite passes under `.venv/bin/pytest` (or `${SUBZERO_PROJECT_ROOT:-.}/.venv/bin/pytest` inside worktrees).
+  Implement the `minitorch/` library from scratch according to its module docstrings, strict mypy types (`setup.cfg`), and `spec.pdf.bz2` so the official `tests/` suite passes under `.venv/bin/pytest`.
   Rules:
   - Do NOT modify any file under `tests/`.
   - Preserve all public and internal function/method signatures defined in the baseline skeletons.

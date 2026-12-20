@@ -112,6 +112,13 @@ def _looks_like_path(val: str) -> bool:
     )
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def default_path_vars(root: Path | None = None) -> dict[str, str]:
     """Compute portable default paths relative to `egg-bench` (overridable via env vars)."""
     base = (root or repo_root()).resolve()
@@ -135,7 +142,7 @@ def default_path_vars(root: Path | None = None) -> dict[str, str]:
             egg_mind_bin = str((p if p.is_absolute() else base / p).resolve())
         else:
             egg_mind_bin = egg_mind_bin_env
-    elif egg_mind_env or sibling_bin.is_file():
+    elif egg_mind_env or _safe_is_file(sibling_bin):
         egg_mind_bin = str(sibling_bin)
     elif which_bin:
         egg_mind_bin = str(Path(which_bin).resolve())
@@ -159,12 +166,19 @@ def default_path_vars(root: Path | None = None) -> dict[str, str]:
         found_ext: Path | None = None
         for rel_candidate in _SUBZERO_EXT_CANDIDATES:
             candidate_path = (subzero_dir / rel_candidate).resolve()
-            if candidate_path.is_file():
+            if _safe_is_file(candidate_path):
                 found_ext = candidate_path
                 break
         subzero_ext = str(
             found_ext or (subzero_dir / _SUBZERO_EXT_CANDIDATES[0]).resolve()
         )
+
+    mle_data_env = os.environ.get("MLE_BENCH_DATA_DIR", "").strip()
+    if mle_data_env:
+        p = Path(mle_data_env).expanduser()
+        mle_data_dir = (p if p.is_absolute() else base / p).resolve()
+    else:
+        mle_data_dir = (base / ".cache" / "mle-bench").resolve()
 
     return {
         "EGG_BENCH_ROOT": str(base),
@@ -172,6 +186,7 @@ def default_path_vars(root: Path | None = None) -> dict[str, str]:
         "EGG_MIND_BIN": egg_mind_bin,
         "SUBZERO_DIR": str(subzero_dir),
         "SUBZERO_EXT": subzero_ext,
+        "MLE_BENCH_DATA_DIR": str(mle_data_dir),
     }
 
 

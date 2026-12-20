@@ -12,7 +12,7 @@ import sys
 from typing import Sequence
 
 from egg_bench.adapters import get_adapter
-from egg_bench.adapters.mle_bench import MleBenchAdapter
+from egg_bench.adapters.mle_bench import MleBenchAdapter, VALID_PREPARE_SOURCES
 from egg_bench.adapters.terminal_bench import TerminalBenchAdapter
 from egg_bench.config import (
     VALID_RUNTIMES,
@@ -32,7 +32,15 @@ from egg_bench.docker_runtime import (
     build_docker_image,
 )
 from egg_bench.models import PreparedWorkspace
-from egg_bench.reporting import load_run_result, render_ab_markdown, write_comparison_report
+from egg_bench.reporting import (
+    compute_run_delta,
+    find_latest_matching_run,
+    load_run_result,
+    render_ab_markdown,
+    render_regression_markdown,
+    write_comparison_report,
+    write_regression_report,
+)
 from egg_bench.runner import apply_parallelism_overrides, execute_batch, execute_single_run
 from egg_bench.telemetry import collect_telemetry
 
@@ -118,6 +126,11 @@ def _add_profile_override_args(parser: argparse.ArgumentParser) -> None:
         help="Additional environment variable(s) to pass into the container",
     )
     parser.add_argument(
+        "--egg-mind-ref",
+        default=None,
+        help="Run against a specific `egg-mind` git branch, tag, or commit SHA (builds/reuses a ref-tagged Docker image without touching your egg-mind working tree)",
+    )
+    parser.add_argument(
         "--worker-parallel",
         type=int,
         default=None,
@@ -149,6 +162,11 @@ def _add_profile_override_args(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help="Directory where run artifacts are written (default: <repo>/runs)",
+    )
+    parser.add_argument(
+        "--no-auto-prepare",
+        action="store_true",
+        help="Disable automatic dataset download/preparation for MLE-bench tasks",
     )
     parser.add_argument(
         "--dry-run",
@@ -212,15 +230,46 @@ def _cmd_run(args: argparse.Namespace) -> int:
         docker_network=args.docker_network,
         env_file=args.env_file,
         docker_env=docker_env_overrides or None,
+        egg_mind_ref=args.egg_mind_ref,
     )
-    if parsed_timeout is not None:
+    if parsed_timeout is not None or args.no_auto_prepare:
         task = copy.deepcopy(task)
-        task.timeout_sec = parsed_timeout
+        if parsed_timeout is not None:
+            task.timeout_sec = parsed_timeout
+        if args.no_auto_prepare:
+            task.raw["auto_prepare"] = False
 
     runs_root = (args.runs_dir or (root / "runs")).expanduser().resolve()
+
+    baseline_path: Path | None = None
+    if args.compare_to:
+        if args.compare_to.strip().lower() == "latest":
+            baseline_path = find_latest_matching_run(runs_root, task_id=task.id, profile=profile.name)
+            if baseline_path is None:
+                print(
+                    f"NOTE: --compare-to latest found no prior completed run for {task.id} / {profile.name} under {runs_root}",
+                    file=sys.stderr,
+                )
+        else:
+            baseline_path = Path(args.compare_to).expanduser().resolve()
+            if not baseline_path.exists():
+                raise FileNotFoundError(f"--compare-to path not found: {baseline_path}")
+
     result = execute_single_run(task, profile, runs_root, dry_run=args.dry_run)
-    print(render_ab_markdown([result]))
+
+    regressed = False
+    if baseline_path is not None and not args.dry_run:
+        baseline = load_run_result(baseline_path)
+        reg_md, reg_json, delta = write_regression_report(baseline, result, Path(result.run_dir))
+        print(reg_md.read_text(encoding="utf-8"))
+        print(f"Saved regression report: {reg_md} and {reg_json}")
+        regressed = bool(delta["regressed"])
+    else:
+        print(render_ab_markdown([result]))
+
     print(f"Saved run result: {Path(result.run_dir) / 'result.json'}")
+    if args.fail_on_regression and regressed:
+        return 2
     return 0 if (args.dry_run or result.grade.passed) else 1
 
 
@@ -259,31 +308,40 @@ def _cmd_ab(args: argparse.Namespace) -> int:
     tasks = []
     for tid in deduped_task_ids:
         t = load_task(tid, root=root)
-        if parsed_timeout is not None:
+        if parsed_timeout is not None or args.no_auto_prepare:
             t = copy.deepcopy(t)
-            t.timeout_sec = parsed_timeout
+            if parsed_timeout is not None:
+                t.timeout_sec = parsed_timeout
+            if args.no_auto_prepare:
+                t.raw["auto_prepare"] = False
         tasks.append(t)
 
+    ref_list = [r.strip() for r in (args.egg_mind_refs or []) if r and r.strip()]
     profiles = []
     for pname in args.profiles:
-        p = load_profile(pname, root=root)
-        p = apply_parallelism_overrides(
-            p,
-            worker_parallel=args.worker_parallel,
-            model_parallel_overrides=mp_overrides or None,
-            model=args.model,
-            thinking=args.thinking,
-            timeout_sec=parsed_timeout,
-            idle_timeout_sec=parsed_idle_timeout,
-            user_input_policy=args.user_input_policy,
-            max_auto_continues=args.max_auto_continues,
-            runtime=args.runtime,
-            docker_image=args.docker_image,
-            docker_network=args.docker_network,
-            env_file=args.env_file,
-            docker_env=docker_env_overrides or None,
-        )
-        profiles.append(p)
+        base_p = load_profile(pname, root=root)
+        target_refs: list[str | None] = ref_list if ref_list else [args.egg_mind_ref]
+        for ref_item in target_refs:
+            p = apply_parallelism_overrides(
+                base_p,
+                worker_parallel=args.worker_parallel,
+                model_parallel_overrides=mp_overrides or None,
+                model=args.model,
+                thinking=args.thinking,
+                timeout_sec=parsed_timeout,
+                idle_timeout_sec=parsed_idle_timeout,
+                user_input_policy=args.user_input_policy,
+                max_auto_continues=args.max_auto_continues,
+                runtime=args.runtime,
+                docker_image=args.docker_image,
+                docker_network=args.docker_network,
+                env_file=args.env_file,
+                docker_env=docker_env_overrides or None,
+                egg_mind_ref=ref_item,
+            )
+            if ref_list and ref_item:
+                p.name = f"{base_p.name}@{ref_item}"
+            profiles.append(p)
 
     jobs = [(task, profile) for task in tasks for profile in profiles]
     runs_root = (args.runs_dir or (root / "runs")).expanduser().resolve()
@@ -297,8 +355,13 @@ def _cmd_ab(args: argparse.Namespace) -> int:
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = runs_root / f"ab_{ts}"
     md_path, json_path = write_comparison_report(results, out_dir)
-    print(md_path.read_text(encoding="utf-8"))
-    print(f"Saved A/B comparison: {md_path} and {json_path}")
+    if len(results) == 2 and results[0].task_id == results[1].task_id and not args.dry_run:
+        reg_md, reg_json, _ = write_regression_report(results[0], results[1], out_dir)
+        print(reg_md.read_text(encoding="utf-8"))
+        print(f"Saved A/B comparison: {md_path}, {json_path}, and {reg_md} ({reg_json})")
+    else:
+        print(md_path.read_text(encoding="utf-8"))
+        print(f"Saved A/B comparison: {md_path} and {json_path}")
     return 0
 
 
@@ -350,6 +413,43 @@ def _cmd_grade(args: argparse.Namespace) -> int:
                     f"hazards={telemetry.egg_hazards or '-'}"
                 )
     return 0 if grade.passed else 1
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    baseline = load_run_result(Path(args.baseline))
+    candidate_arg = args.candidate.strip()
+    if candidate_arg.lower() == "latest":
+        runs_root = (args.runs_dir or (repo_root() / "runs")).expanduser().resolve()
+        found = find_latest_matching_run(
+            runs_root,
+            task_id=baseline.task_id,
+            profile=baseline.profile,
+            exclude_run_id=baseline.run_id,
+        )
+        if found is None:
+            raise FileNotFoundError(
+                f"No newer completed run found for {baseline.task_id} / {baseline.profile} under {runs_root}"
+            )
+        candidate = load_run_result(found)
+    else:
+        candidate = load_run_result(Path(candidate_arg))
+
+    delta = compute_run_delta(baseline, candidate)
+    md = render_regression_markdown(baseline, candidate)
+    if args.out is not None:
+        out_path = Path(args.out).expanduser().resolve()
+        if out_path.suffix.lower() == ".md":
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(md, encoding="utf-8")
+        else:
+            write_regression_report(baseline, candidate, out_path)
+    if args.json:
+        print(json.dumps(delta, indent=2))
+    else:
+        print(md)
+    if args.fail_on_regression and delta["regressed"]:
+        return 2
+    return 0
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
@@ -413,6 +513,108 @@ def _cmd_import_mle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prepare_mle(args: argparse.Namespace) -> int:
+    root = repo_root()
+    target = str(args.target).strip()
+
+    # Try resolving target as an existing mle_bench task YAML first
+    task = None
+    for candidate in (target, f"mle_bench/{target}" if "/" not in target else ""):
+        if not candidate:
+            continue
+        try:
+            loaded = load_task(candidate, root=root)
+        except FileNotFoundError:
+            continue
+        if loaded.suite == "mle_bench":
+            task = loaded
+            break
+        raise ValueError(f"Task '{loaded.id}' belongs to suite '{loaded.suite}', expected 'mle_bench'")
+
+    prep_cfg = (
+        task.raw.get("prepare")
+        if task is not None and isinstance(task.raw.get("prepare"), dict)
+        else {}
+    )
+    competition = (
+        str(task.raw.get("competition") or task.id.split("/", 1)[-1]).strip()
+        if task is not None
+        else target
+    )
+    dest_dir = (
+        Path(args.data_dir)
+        if args.data_dir
+        else (Path(str(task.raw["data_dir"])) if task is not None and str(task.raw.get("data_dir") or "").strip() else None)
+    )
+    medals: dict[str, float] = {}
+    if task is not None and isinstance(task.raw.get("medals"), dict):
+        for tier in ("bronze", "silver", "gold"):
+            if task.raw["medals"].get(tier) is not None:
+                medals[tier] = float(task.raw["medals"][tier])
+    for tier, val in (("bronze", args.bronze), ("silver", args.silver), ("gold", args.gold)):
+        if val is not None:
+            medals[tier] = float(val)
+
+    metric = args.metric or (str(task.raw.get("metric") or "").strip() if task is not None else None) or None
+    direction = args.direction or (str(task.raw.get("direction") or "").strip() if task is not None else None) or None
+    id_col = args.id_col or (str(task.raw.get("id_column") or "").strip() if task is not None else None) or None
+    target_col = args.target_col or (str(task.raw.get("target_column") or "").strip() if task is not None else None) or None
+    gt_file = (
+        str(task.raw.get("ground_truth_file") or "test_labels.csv").strip()
+        if task is not None
+        else "test_labels.csv"
+    )
+    public_subdir = str(task.raw.get("public_subdir") or "public").strip() if task is not None else "public"
+    private_subdir = str(task.raw.get("private_subdir") or "private").strip() if task is not None else "private"
+    source = args.source or str(prep_cfg.get("source") or "auto")
+    test_size = args.test_size if args.test_size is not None else float(prep_cfg.get("test_size", 0.2))
+    seed = args.seed if args.seed is not None else int(prep_cfg.get("random_state", 42))
+    stratify = prep_cfg.get("stratify")
+
+    prepared_dir = MleBenchAdapter.prepare_competition(
+        competition=competition,
+        dest_dir=dest_dir,
+        source=source,
+        from_zip=args.from_zip,
+        from_raw=args.from_raw,
+        force=args.force,
+        env_file=args.env_file,
+        root=root,
+        public_subdir=public_subdir,
+        private_subdir=private_subdir,
+        ground_truth_file=gt_file,
+        id_column=id_col,
+        target_column=target_col,
+        test_size=test_size,
+        random_state=seed,
+        stratify=stratify,
+        metric=metric,
+        direction=direction,
+        medals=medals or None,
+        description=task.description if task is not None else None,
+    )
+    print(f"Prepared MLE-bench dataset ({competition}): {prepared_dir}")
+
+    if args.write_task:
+        if not metric:
+            raise ValueError("--write-task requires --metric (or an existing task YAML with a metric)")
+        written = MleBenchAdapter.import_task(
+            data_dir=prepared_dir,
+            slug=competition,
+            metric=metric,
+            direction=direction,
+            id_column=id_col,
+            target_column=target_col,
+            bronze=medals.get("bronze"),
+            silver=medals.get("silver"),
+            gold=medals.get("gold"),
+            root=root,
+        )
+        print(f"Wrote MLE-bench task YAML: {written}")
+
+    return 0
+
+
 def _cmd_docker_build(args: argparse.Namespace) -> int:
     root = repo_root()
     reggie_dir = Path(args.reggiellm_dir) if args.reggiellm_dir else None
@@ -425,12 +627,14 @@ def _cmd_docker_build(args: argparse.Namespace) -> int:
         no_cache=args.no_cache,
         dry_run=args.dry_run,
         root=root,
+        egg_mind_ref=args.egg_mind_ref,
     )
+    built_tag = cmd[cmd.index("-t") + 1] if "-t" in cmd else args.image
     if args.dry_run:
         print("Dry-run docker build command:")
         print(" ".join(cmd))
     else:
-        print(f"Built isolated Docker image: {args.image}")
+        print(f"Built isolated Docker image: {built_tag}")
     return 0
 
 
@@ -471,6 +675,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Always fetch reggiellm-pi from qdash during docker build instead of staging ~/.pi/reggiellm-pi",
     )
+    p_db.add_argument(
+        "--egg-mind-ref",
+        default=None,
+        help="Build the image from a specific `egg-mind` git branch, tag, or commit SHA (auto-tags image unless --image is set)",
+    )
     p_db.add_argument("--no-cache", action="store_true", help="Pass --no-cache to docker build")
     p_db.add_argument("--dry-run", action="store_true", help="Stage context and print docker build command without running")
     p_db.set_defaults(func=_cmd_docker_build)
@@ -489,6 +698,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run a single benchmark task with one agent profile")
     p_run.add_argument("--task", required=True, help="Task ID (e.g. commit0/minitorch) or YAML path")
     p_run.add_argument("--profile", required=True, help="Profile name (e.g. vanilla, eggmind) or YAML path")
+    p_run.add_argument(
+        "--compare-to",
+        default=None,
+        help="Compare completed run against a baseline run directory/result.json, or 'latest' for the most recent matching run",
+    )
+    p_run.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 2 if --compare-to detects a regression (pass/score/integrity/mypy/egg-mind status)",
+    )
     _add_profile_override_args(p_run)
     p_run.set_defaults(func=_cmd_run)
 
@@ -500,7 +719,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--profiles",
         nargs="+",
         required=True,
-        help="Two or more agent profile names or YAML paths",
+        help="One or more agent profile names or YAML paths",
+    )
+    p_ab.add_argument(
+        "--egg-mind-refs",
+        nargs="+",
+        default=None,
+        help="Compare multiple `egg-mind` git branches/commits on the selected profile(s), e.g. --profiles eggmind-spec --egg-mind-refs main feat/lean",
     )
     p_ab.add_argument(
         "--max-parallel",
@@ -524,6 +749,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("runs", nargs="+", help="One or more run directories or result.json paths")
     p_report.add_argument("--out", default=None, help="Optional output directory or .md file path")
     p_report.set_defaults(func=_cmd_report)
+
+    # compare
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Compare a candidate run against a baseline run with regression detection and percentage deltas",
+    )
+    p_cmp.add_argument("baseline", help="Baseline run directory or result.json path")
+    p_cmp.add_argument(
+        "candidate",
+        help="Candidate run directory, result.json path, or 'latest' for the newest matching run",
+    )
+    p_cmp.add_argument("--runs-dir", type=Path, default=None, help="Runs root used when candidate is 'latest'")
+    p_cmp.add_argument("--out", default=None, help="Optional output directory or .md file path")
+    p_cmp.add_argument("--json", action="store_true", help="Output structured delta JSON instead of Markdown")
+    p_cmp.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 2 if any regression is detected",
+    )
+    p_cmp.set_defaults(func=_cmd_compare)
 
     # import-tb
     p_tb = sub.add_parser("import-tb", help="Import a Terminal-Bench / Harbor task directory")
@@ -550,6 +795,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_mle.add_argument("--gold", type=float, default=None, help="Gold medal threshold")
     p_mle.add_argument("--out", default=None, help="Optional output YAML file path or directory")
     p_mle.set_defaults(func=_cmd_import_mle)
+
+    # prepare-mle
+    p_pmle = sub.add_parser(
+        "prepare-mle",
+        help="Download/split and cache an MLE-bench competition into public/ and private/ directories",
+    )
+    p_pmle.add_argument(
+        "target",
+        help="MLE-bench task ID (e.g. mle_bench/spaceship-titanic), task YAML path, or Kaggle competition slug",
+    )
+    p_pmle.add_argument(
+        "--source",
+        choices=list(VALID_PREPARE_SOURCES),
+        default=None,
+        help="Data source backend: auto (mlebench -> kaggle, default), mlebench, kaggle, or synthetic",
+    )
+    p_pmle.add_argument(
+        "--from-zip",
+        default=None,
+        help="Prepare from a locally downloaded Kaggle competition .zip archive (no Kaggle API key needed)",
+    )
+    p_pmle.add_argument(
+        "--from-raw",
+        default=None,
+        help="Prepare from an extracted raw competition directory containing train.csv",
+    )
+    p_pmle.add_argument(
+        "--data-dir",
+        default=None,
+        help="Destination directory for prepared public/ and private/ splits (default: task data_dir or .cache/mle-bench/<slug>)",
+    )
+    p_pmle.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional .env file containing KAGGLE_USERNAME / KAGGLE_KEY / KAGGLE_API_TOKEN",
+    )
+    p_pmle.add_argument("--test-size", type=float, default=None, help="Holdout split fraction (default: 0.2)")
+    p_pmle.add_argument("--seed", type=int, default=None, help="Deterministic split seed (default: 42)")
+    p_pmle.add_argument("--force", action="store_true", help="Re-prepare even if cached public/ and private/ already exist")
+    p_pmle.add_argument(
+        "--write-task",
+        action="store_true",
+        help="Also write/update tasks/mle_bench/<slug>.yaml pointing to the prepared dataset",
+    )
+    p_pmle.add_argument("--metric", default=None, help="Evaluation metric (e.g. accuracy, roc_auc, rmse)")
+    p_pmle.add_argument("--direction", choices=["max", "min"], default=None, help="Optimization direction")
+    p_pmle.add_argument("--id-col", default=None, help="ID column name (auto-detected if omitted)")
+    p_pmle.add_argument("--target-col", default=None, help="Target column name (auto-detected if omitted)")
+    p_pmle.add_argument("--bronze", type=float, default=None, help="Bronze medal threshold")
+    p_pmle.add_argument("--silver", type=float, default=None, help="Silver medal threshold")
+    p_pmle.add_argument("--gold", type=float, default=None, help="Gold medal threshold")
+    p_pmle.set_defaults(func=_cmd_prepare_mle)
 
     return parser
 

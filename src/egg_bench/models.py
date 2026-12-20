@@ -36,6 +36,7 @@ class AgentProfile:
     docker_network: str | None = None
     env_file: str | None = None
     docker_env: dict[str, str] = field(default_factory=dict)
+    egg_mind_ref: str | None = None
     subzero_yaml: dict[str, Any] | None = None
     prompt_prefix: str = ""
     source_path: str | None = None
@@ -157,6 +158,7 @@ class RunResult:
     notes: list[str] = field(default_factory=list)
     ui_requests_handled: int = 0
     auto_continues_used: int = 0
+    provenance: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

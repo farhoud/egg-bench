@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import csv
+import io
+import json
 import math
 import shutil
 import subprocess
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +18,16 @@ import pytest
 
 from egg_bench.adapters.mle_bench import (
     MleBenchAdapter,
+    _SafeAuthRedirectHandler,
     assign_medal,
     compute_metric,
     default_direction,
+    load_kaggle_credentials,
+    prepare_from_raw_dir,
+    prepare_synthetic_competition,
+    resolve_prepared_layout,
 )
+from egg_bench.cli import main as cli_main
 from egg_bench.config import load_task
 from egg_bench.models import AgentProfile, TaskSpec
 
@@ -169,10 +180,18 @@ def test_prepare_copies_only_public_and_initializes_git(tmp_path: Path) -> None:
         (comp_dir / "private" / "test_labels.csv").resolve()
     )
 
-    # .gitignore ignores expected paths
+    # Vanilla profile .gitignore omits egg-mind/subzero entries; egg-mind profile includes them
     gitignore = (ws / ".gitignore").read_text(encoding="utf-8")
+    assert ".venv/" in gitignore
+    for hidden in (".egg-memory/", ".agents/subzero/", ".agents/reports/", ".agents/egg-mind/"):
+        assert hidden not in gitignore
+
+    egg_profile = _make_profile(prompt_prefix="PREFIX")
+    egg_profile.subzero_yaml = {"require_agent": True}
+    prepared_egg = adapter.prepare(task, tmp_path / "run_001_egg", egg_profile)
+    egg_gitignore = (prepared_egg.workspace_dir / ".gitignore").read_text(encoding="utf-8")
     for entry in (".venv/", ".egg-memory/", ".agents/subzero/", ".agents/reports/", ".agents/egg-mind/"):
-        assert entry in gitignore
+        assert entry in egg_gitignore
 
     # Clean git repo on main with tag benchmark-baseline
     branch = subprocess.run(
@@ -752,3 +771,357 @@ def test_import_task_autodetects_schema_and_loads_cleanly(tmp_path: Path, gt_nam
     assert grade.passed is True
     assert grade.primary_score == pytest.approx(1.0)
     assert grade.metrics["medal"] == "gold"
+
+
+# ---------------------------------------------------------------------------
+# Auto-prepare, caching, Kaggle/mlebench backends, and `prepare-mle` CLI tests
+# ---------------------------------------------------------------------------
+
+
+def _make_raw_kaggle_zip(zip_path: Path, *, n_rows: int = 40, nested: bool = False) -> Path:
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    buf_train = io.StringIO()
+    w_train = csv.DictWriter(buf_train, fieldnames=["PassengerId", "Age", "Cabin", "Transported"])
+    w_train.writeheader()
+    for i in range(n_rows):
+        w_train.writerow(
+            {
+                "PassengerId": f"{i:04d}_01",
+                "Age": str(20 + (i % 30)),
+                "Cabin": f"B/{i}/P",
+                "Transported": "True" if i % 2 == 0 else "False",
+            }
+        )
+
+    buf_sub = io.StringIO()
+    w_sub = csv.DictWriter(buf_sub, fieldnames=["PassengerId", "Transported"])
+    w_sub.writeheader()
+    w_sub.writerow({"PassengerId": "9999_01", "Transported": "False"})
+
+    prefix = "spaceship-titanic/" if nested else ""
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr(f"{prefix}train.csv", buf_train.getvalue())
+        zf.writestr(f"{prefix}sample_submission.csv", buf_sub.getvalue())
+    return zip_path
+
+
+def test_prepare_competition_from_zip_splits_deterministically_and_grades(tmp_path: Path) -> None:
+    zip_path = _make_raw_kaggle_zip(tmp_path / "downloads" / "spaceship-titanic.zip", n_rows=50, nested=True)
+    dest_dir = tmp_path / "cache" / "spaceship-titanic"
+
+    prepared_dir = MleBenchAdapter.prepare_competition(
+        "spaceship-titanic",
+        dest_dir=dest_dir,
+        from_zip=zip_path,
+        metric="accuracy",
+        direction="max",
+        medals={"bronze": 0.79, "silver": 0.80, "gold": 0.81},
+        test_size=0.2,
+        random_state=42,
+    )
+    assert prepared_dir == dest_dir.resolve()
+    assert (prepared_dir / "public" / "train.csv").is_file()
+    assert (prepared_dir / "public" / "test.csv").is_file()
+    assert (prepared_dir / "public" / "sample_submission.csv").is_file()
+    assert (prepared_dir / "public" / "description.md").is_file()
+    assert (prepared_dir / "private" / "test_labels.csv").is_file()
+
+    # Verify target column is strictly stripped from public/test.csv
+    with (prepared_dir / "public" / "test.csv").open("r", encoding="utf-8") as fh:
+        test_reader = csv.DictReader(fh)
+        assert test_reader.fieldnames is not None
+        assert "Transported" not in test_reader.fieldnames
+        test_ids = [row["PassengerId"] for row in test_reader]
+    with (prepared_dir / "private" / "test_labels.csv").open("r", encoding="utf-8") as fh:
+        gt_rows = list(csv.DictReader(fh))
+    assert len(test_ids) == 10
+    assert [r["PassengerId"] for r in gt_rows] == test_ids
+
+    # Verify train + test partition is disjoint and complete
+    with (prepared_dir / "public" / "train.csv").open("r", encoding="utf-8") as fh:
+        train_ids = [row["PassengerId"] for row in csv.DictReader(fh)]
+    assert len(train_ids) == 40
+    assert set(train_ids).isdisjoint(set(test_ids))
+
+    # End-to-end adapter prepare + grade
+    adapter = MleBenchAdapter()
+    task = _make_task(prepared_dir, medals={"bronze": 0.79, "silver": 0.80, "gold": 0.81})
+    ws_prepared = adapter.prepare(task, tmp_path / "run_zip", _make_profile())
+    shutil.copy2(prepared_dir / "private" / "test_labels.csv", ws_prepared.workspace_dir / "submission.csv")
+    grade = adapter.grade(task, ws_prepared)
+    assert grade.integrity_ok is True
+    assert grade.passed is True
+    assert grade.primary_score == pytest.approx(1.0)
+    assert grade.metrics["medal"] == "gold"
+
+
+def test_prepare_from_zip_blocks_zip_slip_traversal(tmp_path: Path) -> None:
+    bad_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../escape.txt", "pwned")
+    with pytest.raises(ValueError, match="Unsafe zip member path"):
+        MleBenchAdapter.prepare_competition("evil", dest_dir=tmp_path / "out", from_zip=bad_zip)
+
+
+def test_prepare_synthetic_classification_and_regression_end_to_end(tmp_path: Path) -> None:
+    cls_dir = prepare_synthetic_competition(
+        tmp_path / "synth_cls",
+        competition="spaceship-titanic",
+        id_column="PassengerId",
+        target_column="Transported",
+        metric="accuracy",
+        n_samples=120,
+        n_features=6,
+    )
+    adapter = MleBenchAdapter()
+    task = _make_task(cls_dir, medals={"bronze": 0.7, "silver": 0.8, "gold": 0.9})
+    ws = adapter.prepare(task, tmp_path / "run_synth_cls", _make_profile())
+    shutil.copy2(cls_dir / "private" / "test_labels.csv", ws.workspace_dir / "submission.csv")
+    grade = adapter.grade(task, ws)
+    assert grade.passed is True
+    assert grade.primary_score == pytest.approx(1.0)
+
+    reg_dir = prepare_synthetic_competition(
+        tmp_path / "synth_reg",
+        competition="house-prices",
+        id_column="Id",
+        target_column="SalePrice",
+        metric="rmse",
+        n_samples=100,
+        n_features=5,
+    )
+    reg_task = _make_task(
+        reg_dir,
+        id_column="Id",
+        target_column="SalePrice",
+        metric="rmse",
+        direction="min",
+        medals={"bronze": 5.0, "silver": 2.0, "gold": 0.5},
+    )
+    ws_reg = adapter.prepare(reg_task, tmp_path / "run_synth_reg", _make_profile())
+    shutil.copy2(reg_dir / "private" / "test_labels.csv", ws_reg.workspace_dir / "submission.csv")
+    grade_reg = adapter.grade(reg_task, ws_reg)
+    assert grade_reg.passed is True
+    assert grade_reg.primary_score == pytest.approx(0.0)
+
+
+def test_supports_openai_mlebench_prepared_subdir_layout_and_import_slug(tmp_path: Path) -> None:
+    outer = tmp_path / "mle-cache" / "spaceship-titanic"
+    prep_dir = outer / "prepared"
+    # Build public/ + private/test.csv inside outer/prepared/
+    comp = _make_competition(tmp_path / "src_tmp", gt_filename="test.csv")
+    shutil.copytree(comp / "public", prep_dir / "public")
+    shutil.copytree(comp / "private", prep_dir / "private")
+
+    assert resolve_prepared_layout(outer) == prep_dir.resolve()
+    assert resolve_prepared_layout(prep_dir) == prep_dir.resolve()
+
+    # Task pointing to outer dir + default ground_truth_file="test_labels.csv" auto-detects private/test.csv
+    adapter = MleBenchAdapter()
+    task = _make_task(outer, ground_truth_file="test_labels.csv", medals={"bronze": 0.7})
+    ws = adapter.prepare(task, tmp_path / "run_nested", _make_profile())
+    assert ws.metadata["ground_truth_file"] == "test.csv"
+    shutil.copy2(prep_dir / "private" / "test.csv", ws.workspace_dir / "submission.csv")
+    grade = adapter.grade(task, ws)
+    assert grade.integrity_ok is True
+    assert grade.passed is True
+    assert grade.primary_score == pytest.approx(1.0)
+
+    # Importing `outer/prepared` derives slug `spaceship-titanic` (not `prepared`)
+    fake_repo = tmp_path / "fake_repo"
+    yaml_path = MleBenchAdapter.import_task(prep_dir, metric="accuracy", root=fake_repo)
+    assert yaml_path.name == "spaceship-titanic.yaml"
+
+
+def test_load_kaggle_credentials_precedence_and_missing_instructions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN", "KAGGLE_CONFIG_DIR"):
+        monkeypatch.delenv(var, raising=False)
+
+    kaggle_cfg_dir = tmp_path / "kaggle_cfg"
+    kaggle_cfg_dir.mkdir()
+    monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(kaggle_cfg_dir))
+
+    # Empty when no creds exist
+    assert load_kaggle_credentials(root=tmp_path) == {}
+
+    # Reads kaggle.json
+    (kaggle_cfg_dir / "kaggle.json").write_text(
+        json.dumps({"username": "json_user", "key": "json_key"}),
+        encoding="utf-8",
+    )
+    assert load_kaggle_credentials(root=tmp_path) == {"username": "json_user", "key": "json_key"}
+
+    # .env overrides kaggle.json
+    (tmp_path / ".env").write_text("KAGGLE_USERNAME=dotenv_user\nKAGGLE_KEY=dotenv_key\n", encoding="utf-8")
+    assert load_kaggle_credentials(root=tmp_path) == {"username": "dotenv_user", "key": "dotenv_key"}
+
+    # Process env overrides .env
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "tok_env_123")
+    creds = load_kaggle_credentials(root=tmp_path)
+    assert creds["token"] == "tok_env_123"
+    assert creds["username"] == "dotenv_user"
+
+    # Pasting KGAT_ token into KAGGLE_KEY maps cleanly to Bearer token
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    monkeypatch.setenv("KAGGLE_KEY", "KGAT_pasted_in_key")
+    monkeypatch.delenv("KAGGLE_USERNAME", raising=False)
+    (tmp_path / ".env").unlink()
+    creds2 = load_kaggle_credentials(root=tmp_path)
+    assert creds2 == {"token": "KGAT_pasted_in_key"}
+
+
+def test_safe_auth_redirect_handler_strips_authorization_cross_origin() -> None:
+    handler = _SafeAuthRedirectHandler()
+    req = urllib.request.Request(
+        "https://www.kaggle.com/api/v1/competitions/data/download-all/spaceship-titanic",
+        headers={"Authorization": "Bearer KGAT_secret", "User-Agent": "egg-bench/0.1"},
+    )
+    # Cross-origin redirect to signed GCS URL strips Authorization
+    cross = handler.redirect_request(
+        req,
+        fp=None,
+        code=302,
+        msg="Found",
+        headers={},
+        newurl="https://storage.googleapis.com/kaggle-competitions-data/spaceship-titanic.zip?X-Goog-Signature=abc",
+    )
+    assert cross is not None
+    assert cross.get_header("Authorization") is None
+    assert cross.get_header("User-agent") == "egg-bench/0.1"
+
+    # Same-origin redirect preserves Authorization
+    same = handler.redirect_request(
+        req,
+        fp=None,
+        code=302,
+        msg="Found",
+        headers={},
+        newurl="https://www.kaggle.com/api/v1/other",
+    )
+    assert same is not None
+    assert same.get_header("Authorization") == "Bearer KGAT_secret"
+
+
+def test_auto_prepare_in_adapter_and_kaggle_http_download_mock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zip_path = _make_raw_kaggle_zip(tmp_path / "remote.zip", n_rows=30)
+    zip_bytes = zip_path.read_bytes()
+
+    monkeypatch.setenv("EGG_BENCH_ROOT", str(tmp_path))
+    monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(tmp_path / "empty_kaggle"))
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    monkeypatch.setenv("KAGGLE_USERNAME", "alice")
+    monkeypatch.setenv("KAGGLE_KEY", "secret-key")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+
+    seen_requests: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._bio = io.BytesIO(payload)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_open(req: Any, timeout: int = 120) -> _FakeResp:
+        seen_requests.append((req.full_url, req.get_header("Authorization")))
+        return _FakeResp(zip_bytes)
+
+    monkeypatch.setattr("egg_bench.adapters.mle_bench._open_kaggle_url", _fake_open)
+
+    cache_dir = tmp_path / "cache" / "spaceship-titanic"
+    task = _make_task(cache_dir, medals={"bronze": 0.7})
+    task.raw["auto_prepare"] = True
+    task.raw["prepare"] = {"source": "kaggle", "test_size": 0.2, "random_state": 42}
+
+    adapter = MleBenchAdapter()
+    ws = adapter.prepare(task, tmp_path / "run_auto", _make_profile())
+    assert len(seen_requests) == 1
+    assert seen_requests[0][0].endswith("/spaceship-titanic")
+    assert seen_requests[0][1].startswith("Basic ")
+    assert (ws.workspace_dir / "data" / "train.csv").is_file()
+    assert (cache_dir / "private" / "test_labels.csv").is_file()
+
+    # Second prepare() reuses cached dataset with zero network calls
+    adapter.prepare(task, tmp_path / "run_auto_2", _make_profile())
+    assert len(seen_requests) == 1
+
+
+def test_kaggle_403_raises_actionable_rules_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "tok_test")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+
+    def _raise_403(req: Any, timeout: int = 120) -> Any:
+        body = io.BytesIO(b'{"message": "You must accept this competition\'s rules"}')
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", hdrs=None, fp=body)
+
+    monkeypatch.setattr("egg_bench.adapters.mle_bench._open_kaggle_url", _raise_403)
+    with pytest.raises(RuntimeError, match="You must accept this competition's rules"):
+        MleBenchAdapter.prepare_competition(
+            "spaceship-titanic",
+            dest_dir=tmp_path / "out_403",
+            source="kaggle",
+        )
+
+
+def test_cli_prepare_mle_from_zip_and_synthetic_and_write_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_root = tmp_path / "repo"
+    (fake_root / "tasks" / "mle_bench").mkdir(parents=True)
+    monkeypatch.setenv("EGG_BENCH_ROOT", str(fake_root))
+    monkeypatch.setenv("MLE_BENCH_DATA_DIR", str(tmp_path / "mle_cache"))
+
+    # 1) --source synthetic with --write-task
+    rc = cli_main(
+        [
+            "prepare-mle",
+            "demo-comp",
+            "--source",
+            "synthetic",
+            "--metric",
+            "accuracy",
+            "--bronze",
+            "0.75",
+            "--write-task",
+        ]
+    )
+    assert rc == 0
+    assert (tmp_path / "mle_cache" / "demo-comp" / "public" / "train.csv").is_file()
+    assert (tmp_path / "mle_cache" / "demo-comp" / "private" / "test_labels.csv").is_file()
+    yaml_path = fake_root / "tasks" / "mle_bench" / "demo-comp.yaml"
+    assert yaml_path.is_file()
+
+    # 2) --from-zip against existing task YAML with --force
+    zip_path = _make_raw_kaggle_zip(tmp_path / "demo.zip", n_rows=25)
+    rc2 = cli_main(
+        [
+            "prepare-mle",
+            "mle_bench/demo-comp",
+            "--from-zip",
+            str(zip_path),
+            "--id-col",
+            "PassengerId",
+            "--target-col",
+            "Transported",
+            "--force",
+        ]
+    )
+    assert rc2 == 0
+    with (tmp_path / "mle_cache" / "demo-comp" / "public" / "train.csv").open("r", encoding="utf-8") as fh:
+        assert len(list(csv.DictReader(fh))) == 20

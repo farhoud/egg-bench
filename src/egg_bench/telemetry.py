@@ -252,7 +252,9 @@ def _parse_subzero_index(index_path: Path) -> tuple[int, dict[str, int], dict[st
             continue
 
         worker_key = (
-            rec.get("id")
+            rec.get("taskId")
+            or rec.get("task_id")
+            or rec.get("id")
             or rec.get("worker_id")
             or rec.get("workerId")
             or rec.get("agent_id")
@@ -263,7 +265,9 @@ def _parse_subzero_index(index_path: Path) -> tuple[int, dict[str, int], dict[st
         )
         key = str(worker_key)
         merged = dict(records_by_key.get(key, {}))
-        merged.update(rec)
+        for field, val in rec.items():
+            if val is not None and (val != "" or field not in merged):
+                merged[field] = val
         records_by_key[key] = merged
 
     role_counts: dict[str, int] = {}

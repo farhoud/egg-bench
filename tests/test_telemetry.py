@@ -286,3 +286,52 @@ def test_collect_telemetry_handles_missing_paths(tmp_path: Path) -> None:
     assert summary.grand_total_usage.total_tokens == 0
     assert summary.egg_events == 0
     assert summary.egg_root_status is None
+
+
+def test_collect_telemetry_deduplicates_subzero_task_id_rows(tmp_path: Path) -> None:
+    """Append-only Subzero index.jsonl rows using `taskId` must deduplicate to latest status."""
+    workspace_dir = tmp_path / "workspace"
+    _write_jsonl(
+        workspace_dir / ".agents" / "subzero" / "index.jsonl",
+        [
+            {
+                "taskId": "sz-exp1",
+                "agent": "explorer",
+                "status": "running",
+                "model": "qoherent/qwen3.8-flash-next",
+            },
+            {
+                "taskId": "sz-bld1",
+                "agent": "builder",
+                "status": "running",
+                "model": "qoherent/qwen3.8-flash-next",
+            },
+            {
+                "taskId": "sz-exp1",
+                "agent": "explorer",
+                "status": "completed",
+                "sessionFile": "/workspace/.agents/subzero/sessions/sz-exp1.jsonl",
+            },
+            {
+                "taskId": "sz-bld1",
+                # Terminal row omitting `agent` (or setting None) must preserve spawn metadata
+                "agent": None,
+                "status": "failed",
+            },
+            {
+                "task_id": "sz-crt1",
+                "agent": "critic",
+                "status": "running",
+            },
+            {
+                "task_id": "sz-crt1",
+                "agent": "critic",
+                "status": "completed",
+            },
+        ],
+    )
+
+    summary = collect_telemetry(None, workspace_dir)
+    assert summary.worker_count == 3
+    assert summary.worker_roles == {"explorer": 1, "builder": 1, "critic": 1}
+    assert summary.worker_statuses == {"completed": 2, "failed": 1}

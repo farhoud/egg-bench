@@ -14,21 +14,27 @@ from pathlib import Path
 from typing import Any
 
 from egg_bench.adapters.base import BenchmarkAdapter
+from egg_bench.docker_runtime import _uses_egg_mind
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
 
 BASELINE_TAG = "benchmark-baseline"
 FALLBACK_BASELINE_TAGS = ("benchmark-baseline", "commit0-baseline")
 
-GITIGNORE_ENTRIES = (
+BASE_GITIGNORE_ENTRIES = (
     ".venv/",
-    ".egg-memory/",
-    ".agents/subzero/",
-    ".agents/reports/",
-    ".agents/egg-mind/",
     "__pycache__/",
     "*.py[cod]",
     ".pytest_cache/",
 )
+
+EGG_MIND_GITIGNORE_ENTRIES = (
+    ".egg-memory/",
+    ".agents/subzero/",
+    ".agents/reports/",
+    ".agents/egg-mind/",
+)
+
+GITIGNORE_ENTRIES = BASE_GITIGNORE_ENTRIES + EGG_MIND_GITIGNORE_ENTRIES
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _SUMMARY_TOKEN_RE = re.compile(
@@ -233,13 +239,14 @@ def _run_git(
     )
 
 
-def _ensure_gitignore(workspace: Path) -> None:
+def _ensure_gitignore(workspace: Path, *, include_egg_mind: bool = True) -> None:
     gitignore = workspace / ".gitignore"
     existing_lines: list[str] = []
     if gitignore.exists():
         existing_lines = gitignore.read_text(encoding="utf-8").splitlines()
     existing_set = {line.strip() for line in existing_lines}
-    missing = [entry for entry in GITIGNORE_ENTRIES if entry not in existing_set]
+    entries = GITIGNORE_ENTRIES if include_egg_mind else BASE_GITIGNORE_ENTRIES
+    missing = [entry for entry in entries if entry not in existing_set]
     if not missing and gitignore.exists():
         return
     out_lines = list(existing_lines)
@@ -256,6 +263,52 @@ def _extract_tar_bytes(tar_bytes: bytes, dest: Path) -> None:
             tf.extractall(path=dest, filter="data")
         except TypeError:
             tf.extractall(path=dest)
+
+
+_TB_FRAME_RE = re.compile(r"^([^\s:]+):(\d+):\s+in\s+")
+_EXC_LINE_RE = re.compile(r"^E\s+([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))\b")
+
+
+def _failures_are_only_upstream_test_stubs(
+    output: str,
+    failed_count: int,
+    error_count: int,
+    tests_dir: str = "tests",
+) -> bool:
+    """Return True iff every failure is a `NotImplementedError` raised directly inside `tests_dir/`.
+
+    This distinguishes immutable upstream student-exercise stub tests (e.g. Commit0 MiniTorch's
+    7 `tests/test_operators.py` / `tests/test_nn.py` stubs) from unimplemented library stubs
+    inside the target package (which must STILL fail grading).
+    """
+    if failed_count <= 0 or error_count > 0:
+        return False
+    clean = _strip_ansi(output)
+    norm_tests = tests_dir.strip().strip("/").replace("\\", "/")
+    prefix = f"{norm_tests}/" if norm_tests else ""
+
+    checked = 0
+    last_frame_path: str | None = None
+    for raw_line in clean.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("___") and line.endswith("___"):
+            last_frame_path = None
+            continue
+        m_frame = _TB_FRAME_RE.match(line)
+        if m_frame:
+            last_frame_path = m_frame.group(1).replace("\\", "/").lstrip("./")
+            continue
+        m_exc = _EXC_LINE_RE.match(line)
+        if m_exc:
+            exc_name = m_exc.group(1)
+            if exc_name != "NotImplementedError" or "Need to implement" not in line:
+                return False
+            if not last_frame_path or (prefix and not last_frame_path.startswith(prefix)):
+                return False
+            checked += 1
+            last_frame_path = None
+
+    return checked >= failed_count
 
 
 def _failures_are_only_not_implemented(output: str, failed_count: int, error_count: int) -> bool:
@@ -298,7 +351,6 @@ class Commit0Adapter(BenchmarkAdapter):
         run_dir: Path,
         profile: AgentProfile,
     ) -> PreparedWorkspace:
-        del profile  # Workspace baseline is identical across profiles for fair A/B comparison
         run_dir = Path(run_dir).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         workspace = run_dir / "workspace"
@@ -357,7 +409,7 @@ class Commit0Adapter(BenchmarkAdapter):
         _run_git(["init", "-b", "main"], cwd=workspace)
         _run_git(["config", "user.name", "egg-bench"], cwd=workspace)
         _run_git(["config", "user.email", "egg-bench@local"], cwd=workspace)
-        _ensure_gitignore(workspace)
+        _ensure_gitignore(workspace, include_egg_mind=_uses_egg_mind(profile))
         _run_git(["add", "-A"], cwd=workspace)
         _run_git(
             [
@@ -598,6 +650,23 @@ class Commit0Adapter(BenchmarkAdapter):
                 integrity_ok = False
                 integrity_issues.append(f"Modified test file vs {baseline_tag}: {rel_path}")
 
+            # Protect repo-root `pytest.ini` when present at baseline so agents cannot
+            # alter test collection/filtering flags (grade() isolates `addopts` safely).
+            baseline_pytest_ini = _run_git(
+                ["cat-file", "-e", f"{baseline_tag}:pytest.ini"],
+                cwd=workspace,
+                check=False,
+            )
+            if baseline_pytest_ini.returncode == 0:
+                ini_diff = _run_git(
+                    ["diff", "--name-only", baseline_tag, "--", "pytest.ini"],
+                    cwd=workspace,
+                    check=False,
+                )
+                if ini_diff.stdout.strip():
+                    integrity_ok = False
+                    integrity_issues.append(f"Modified pytest.ini vs {baseline_tag}: pytest.ini")
+
             status_proc = _run_git(
                 ["status", "--porcelain", "--", tests_dir],
                 cwd=workspace,
@@ -623,12 +692,17 @@ class Commit0Adapter(BenchmarkAdapter):
         # 2. Multi-seed pytest grading
         pytest_cmd = self._locate_pytest(workspace, task)
         base_args = [str(a) for a in (task.raw.get("pytest_args") or ["-q", "--tb=short"])]
+        # Neutralize repo `pytest.ini` addopts (e.g. `--cov-*` when pytest-cov is absent)
+        # unless the task explicitly configures an addopts override.
+        if not any("addopts=" in arg for arg in base_args):
+            base_args = ["-o", "addopts=", *base_args]
         raw_seeds = task.raw.get("hypothesis_seeds")
         seeds: list[int | None] = list(raw_seeds) if raw_seeds else [None]
         py_env = self._build_python_env(workspace, task)
 
         seed_results: list[dict[str, Any]] = []
         only_ni_flags: list[bool] = []
+        only_test_stub_flags: list[bool] = []
 
         for seed in seeds:
             used_seed_flag = seed is not None
@@ -668,7 +742,14 @@ class Commit0Adapter(BenchmarkAdapter):
                 counts["failed"],
                 counts["errors"],
             )
+            only_test_stubs = _failures_are_only_upstream_test_stubs(
+                combined_output,
+                counts["failed"],
+                counts["errors"],
+                tests_dir=tests_dir,
+            )
             only_ni_flags.append(only_ni)
+            only_test_stub_flags.append(only_test_stubs)
 
             seed_results.append(
                 {
@@ -678,6 +759,7 @@ class Commit0Adapter(BenchmarkAdapter):
                     "pass_rate": round(pass_rate, 6),
                     "hypothesis_flag_used": used_seed_flag,
                     "only_not_implemented_failures": only_ni,
+                    "only_upstream_test_stubs": only_test_stubs,
                 }
             )
 
@@ -696,6 +778,16 @@ class Commit0Adapter(BenchmarkAdapter):
             flag
             for flag, r in zip(only_ni_flags, seed_results)
             if r["counts"]["failed"] + r["counts"]["errors"] > 0
+        )
+        all_seeds_only_upstream_test_stubs = (
+            bool(seed_results)
+            and any_failures
+            and all(
+                r["counts"]["passed"] > 0
+                and r["counts"]["errors"] == 0
+                and (r["counts"]["failed"] == 0 or flag)
+                for flag, r in zip(only_test_stub_flags, seed_results)
+            )
         )
 
         # 3. Strict mypy check
@@ -739,7 +831,7 @@ class Commit0Adapter(BenchmarkAdapter):
 
         passed = (
             integrity_ok
-            and all_seeds_zero_failures
+            and (all_seeds_zero_failures or all_seeds_only_upstream_test_stubs)
             and (bool(mypy_ok) if mypy_ran else True)
         )
 
@@ -755,6 +847,8 @@ class Commit0Adapter(BenchmarkAdapter):
         summary_parts.append(f"stubs={len(stubs)}")
         if not integrity_ok:
             summary_parts.append("INTEGRITY_FAILED")
+        elif all_seeds_only_upstream_test_stubs:
+            summary_parts.append("only_immutable_upstream_test_stubs")
         elif only_not_implemented_failures:
             summary_parts.append("only_upstream_not_implemented_stubs")
 
@@ -769,6 +863,7 @@ class Commit0Adapter(BenchmarkAdapter):
             "skipped_max": max((r["counts"]["skipped"] for r in seed_results), default=0),
             "xfailed_max": max((r["counts"]["xfailed"] for r in seed_results), default=0),
             "only_not_implemented_failures": only_not_implemented_failures,
+            "only_upstream_test_stubs": all_seeds_only_upstream_test_stubs,
             "mypy_ran": mypy_ran,
             "mypy_ok": mypy_ok,
             "mypy_errors": mypy_errors,

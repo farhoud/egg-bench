@@ -253,4 +253,285 @@ def load_run_result(run_dir_or_json: Path) -> RunResult:
         notes=[str(n) for n in (raw.get("notes") or [])],
         ui_requests_handled=int(raw.get("ui_requests_handled", 0)),
         auto_continues_used=int(raw.get("auto_continues_used", 0)),
+        provenance=dict(raw.get("provenance") or {}),
     )
+
+
+def _format_pct_delta(base_val: float, cand_val: float) -> str:
+    if base_val == 0:
+        if cand_val == 0:
+            return "0.0%"
+        return "+inf%" if cand_val > 0 else "-inf%"
+    pct = ((cand_val - base_val) / abs(base_val)) * 100.0
+    sign = "+" if pct > 0 else ""
+    return f"{sign}{pct:.1f}%"
+
+
+def _is_egg_done(status: str | None) -> bool:
+    return bool(status and "done" in status.lower())
+
+
+def _is_zero_hazards(hazards: str | None) -> bool:
+    if not hazards:
+        return True
+    cleaned = hazards.strip().lower().removeprefix("0b").replace("_", "")
+    return bool(cleaned) and set(cleaned) == {"0"}
+
+
+def find_latest_matching_run(
+    runs_root: Path,
+    *,
+    task_id: str,
+    profile: str,
+    exclude_run_id: str | None = None,
+) -> Path | None:
+    """Find the newest completed (non-dry-run) run matching `task_id` and `profile`."""
+    root = Path(runs_root).expanduser().resolve()
+    if not root.is_dir():
+        return None
+
+    # Allow matching base profile name even if candidate profile was suffixed like `eggmind-spec@feat`
+    base_profile = profile.split("@", 1)[0]
+    candidates: list[tuple[str, Path]] = []
+
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.startswith("ab_"):
+            continue
+        res_file = child / "result.json"
+        if not res_file.is_file():
+            continue
+        try:
+            run = load_run_result(res_file)
+        except Exception:
+            continue
+        if exclude_run_id and run.run_id == exclude_run_id:
+            continue
+        if run.grade.primary_metric_name == "dry_run" or "dry_run" in run.notes:
+            continue
+        if run.task_id != task_id:
+            continue
+        if run.profile != profile and run.profile != base_profile:
+            continue
+        candidates.append((run.started_at or child.name, child))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def compute_run_delta(baseline: RunResult, candidate: RunResult) -> dict[str, Any]:
+    """Compute quantitative deltas and regression flags comparing `candidate` against `baseline`."""
+    regressions: list[str] = []
+    improvements: list[str] = []
+
+    if baseline.grade.passed and not candidate.grade.passed:
+        regressions.append("pass status regressed (PASS -> FAIL)")
+    elif not baseline.grade.passed and candidate.grade.passed:
+        improvements.append("pass status improved (FAIL -> PASS)")
+
+    score_delta = candidate.grade.primary_score - baseline.grade.primary_score
+    if score_delta < -1e-9:
+        regressions.append(
+            f"primary_score dropped ({baseline.grade.primary_score:.4f} -> {candidate.grade.primary_score:.4f})"
+        )
+    elif score_delta > 1e-9:
+        improvements.append(
+            f"primary_score improved ({baseline.grade.primary_score:.4f} -> {candidate.grade.primary_score:.4f})"
+        )
+
+    if baseline.grade.integrity_ok and not candidate.grade.integrity_ok:
+        regressions.append("integrity check regressed (OK -> FAIL)")
+
+    base_mypy = baseline.grade.metrics.get("mypy_errors")
+    cand_mypy = candidate.grade.metrics.get("mypy_errors")
+    mypy_delta: int | None = None
+    if isinstance(base_mypy, (int, float)) and isinstance(cand_mypy, (int, float)):
+        mypy_delta = int(cand_mypy) - int(base_mypy)
+        if mypy_delta > 0:
+            regressions.append(f"mypy_errors increased ({int(base_mypy)} -> {int(cand_mypy)})")
+        elif mypy_delta < 0:
+            improvements.append(f"mypy_errors decreased ({int(base_mypy)} -> {int(cand_mypy)})")
+
+    if _is_egg_done(baseline.telemetry.egg_root_status) and not _is_egg_done(candidate.telemetry.egg_root_status):
+        regressions.append(
+            f"egg-mind root status regressed ({baseline.telemetry.egg_root_status} -> {candidate.telemetry.egg_root_status or '-'})"
+        )
+    if (
+        baseline.telemetry.egg_hazards
+        and _is_zero_hazards(baseline.telemetry.egg_hazards)
+        and candidate.telemetry.egg_hazards
+        and not _is_zero_hazards(candidate.telemetry.egg_hazards)
+    ):
+        regressions.append(
+            f"egg-mind hazards regressed ({baseline.telemetry.egg_hazards} -> {candidate.telemetry.egg_hazards})"
+        )
+
+    base_tokens = baseline.telemetry.grand_total_usage.total_tokens
+    cand_tokens = candidate.telemetry.grand_total_usage.total_tokens
+    tokens_delta = cand_tokens - base_tokens
+    wall_delta = candidate.wall_sec - baseline.wall_sec
+
+    base_turns = baseline.telemetry.main.assistant_turns + baseline.telemetry.workers.assistant_turns
+    cand_turns = candidate.telemetry.main.assistant_turns + candidate.telemetry.workers.assistant_turns
+    turns_delta = cand_turns - base_turns
+
+    base_egg_err = baseline.telemetry.main.egg_tool_errors + baseline.telemetry.workers.egg_tool_errors
+    cand_egg_err = candidate.telemetry.main.egg_tool_errors + candidate.telemetry.workers.egg_tool_errors
+
+    if not regressions:
+        if wall_delta < -5.0 or tokens_delta < 0:
+            improvements.append(
+                f"efficiency improved (wall {_format_pct_delta(baseline.wall_sec, candidate.wall_sec)}, "
+                f"tokens {_format_pct_delta(float(base_tokens), float(cand_tokens))})"
+            )
+
+    regressed = len(regressions) > 0
+    if regressed:
+        verdict = "REGRESSION"
+    elif improvements:
+        verdict = "PASS (improved)"
+    else:
+        verdict = "PASS (no regression)"
+
+    return {
+        "verdict": verdict,
+        "regressed": regressed,
+        "regressions": regressions,
+        "improvements": improvements,
+        "baseline_run_id": baseline.run_id,
+        "candidate_run_id": candidate.run_id,
+        "task_id": candidate.task_id,
+        "passed": {"baseline": baseline.grade.passed, "candidate": candidate.grade.passed},
+        "primary_score": {
+            "baseline": baseline.grade.primary_score,
+            "candidate": candidate.grade.primary_score,
+            "delta": round(score_delta, 6),
+        },
+        "integrity_ok": {"baseline": baseline.grade.integrity_ok, "candidate": candidate.grade.integrity_ok},
+        "mypy_errors": (
+            {"baseline": int(base_mypy), "candidate": int(cand_mypy), "delta": mypy_delta}
+            if mypy_delta is not None
+            else None
+        ),
+        "wall_sec": {
+            "baseline": baseline.wall_sec,
+            "candidate": candidate.wall_sec,
+            "delta": round(wall_delta, 3),
+            "pct": _format_pct_delta(baseline.wall_sec, candidate.wall_sec),
+        },
+        "grand_total_tokens": {
+            "baseline": base_tokens,
+            "candidate": cand_tokens,
+            "delta": tokens_delta,
+            "pct": _format_pct_delta(float(base_tokens), float(cand_tokens)),
+        },
+        "total_turns": {
+            "baseline": base_turns,
+            "candidate": cand_turns,
+            "delta": turns_delta,
+            "pct": _format_pct_delta(float(base_turns), float(cand_turns)),
+        },
+        "worker_count": {
+            "baseline": baseline.telemetry.worker_count,
+            "candidate": candidate.telemetry.worker_count,
+            "delta": candidate.telemetry.worker_count - baseline.telemetry.worker_count,
+        },
+        "egg_tool_errors": {
+            "baseline": base_egg_err,
+            "candidate": cand_egg_err,
+            "delta": cand_egg_err - base_egg_err,
+        },
+    }
+
+
+def _format_provenance_line(label: str, run: RunResult) -> str:
+    prov = run.provenance or {}
+    parts = [f"run=`{run.run_id}`", f"profile=`{run.profile}`"]
+    if prov.get("egg_mind_ref") or prov.get("egg_mind_short_sha"):
+        ref_txt = str(prov.get("egg_mind_ref") or "HEAD")
+        sha_txt = str(prov.get("egg_mind_short_sha") or "")
+        dirty_txt = " (dirty)" if prov.get("egg_mind_dirty") else ""
+        parts.append(f"egg-mind=`{ref_txt}@{sha_txt}`{dirty_txt}" if sha_txt else f"egg-mind=`{ref_txt}`{dirty_txt}")
+    if prov.get("subzero_version") or prov.get("subzero_short_sha"):
+        sz_ver = str(prov.get("subzero_version") or "")
+        sz_ref = str(prov.get("subzero_ref") or "")
+        sz_sha = str(prov.get("subzero_short_sha") or "")
+        sz_dirty = " (dirty)" if prov.get("subzero_dirty") else ""
+        if sz_ref and sz_sha:
+            sz_txt = f"{sz_ver} ({sz_ref}@{sz_sha})" if sz_ver else f"{sz_ref}@{sz_sha}"
+        elif sz_sha:
+            sz_txt = f"{sz_ver} ({sz_sha})" if sz_ver else sz_sha
+        else:
+            sz_txt = sz_ver
+        parts.append(f"subzero=`{sz_txt}`{sz_dirty}")
+    if prov.get("docker_image"):
+        parts.append(f"image=`{prov['docker_image']}`")
+    return f"- **{label}:** " + ", ".join(parts)
+
+
+def render_regression_markdown(baseline: RunResult, candidate: RunResult) -> str:
+    """Render a full Baseline vs Candidate comparison with regression gate & percentage deltas."""
+    delta = compute_run_delta(baseline, candidate)
+    lines: list[str] = [
+        render_ab_markdown([baseline, candidate]).rstrip(),
+        "",
+        f"## Regression Check: **{delta['verdict']}**",
+        "",
+        _format_provenance_line("Baseline", baseline),
+        _format_provenance_line("Candidate", candidate),
+        "",
+        "| Metric | Baseline | Candidate | Delta |",
+        "| --- | ---: | ---: | ---: |",
+        f"| Passed | {'PASS' if baseline.grade.passed else 'FAIL'} | {'PASS' if candidate.grade.passed else 'FAIL'} | {'REGRESSION' if (baseline.grade.passed and not candidate.grade.passed) else ('IMPROVED' if (not baseline.grade.passed and candidate.grade.passed) else 'same')} |",
+        f"| Primary Score ({_escape_md_cell(candidate.grade.primary_metric_name)}) | {baseline.grade.primary_score:.4f} | {candidate.grade.primary_score:.4f} | {delta['primary_score']['delta']:+.4f} |",
+        f"| Integrity | {'OK' if baseline.grade.integrity_ok else 'FAIL'} | {'OK' if candidate.grade.integrity_ok else 'FAIL'} | {'REGRESSION' if (baseline.grade.integrity_ok and not candidate.grade.integrity_ok) else 'same'} |",
+    ]
+    if delta["mypy_errors"] is not None:
+        m = delta["mypy_errors"]
+        lines.append(f"| MyPy Errors | {m['baseline']} | {m['candidate']} | {m['delta']:+d} |")
+
+    w = delta["wall_sec"]
+    t = delta["grand_total_tokens"]
+    turns = delta["total_turns"]
+    wk = delta["worker_count"]
+    ee = delta["egg_tool_errors"]
+    lines.extend(
+        [
+            f"| Wall Time | {_format_duration(w['baseline'])} | {_format_duration(w['candidate'])} | {w['delta']:+.1f}s ({w['pct']}) |",
+            f"| Grand Total Tokens | {t['baseline']:,} | {t['candidate']:,} | {t['delta']:+,} ({t['pct']}) |",
+            f"| Total Turns (main+workers) | {turns['baseline']} | {turns['candidate']} | {turns['delta']:+d} ({turns['pct']}) |",
+            f"| Workers | {wk['baseline']} | {wk['candidate']} | {wk['delta']:+d} |",
+            f"| `egg_*` Errors | {ee['baseline']} | {ee['candidate']} | {ee['delta']:+d} |",
+            f"| `egg-mind` Root Status | {_escape_md_cell(_format_egg_status(baseline.telemetry))} | {_escape_md_cell(_format_egg_status(candidate.telemetry))} | - |",
+        ]
+    )
+
+    if delta["regressions"]:
+        lines.extend(["", "### Regressions Detected", *(f"- {item}" for item in delta["regressions"])])
+    if delta["improvements"]:
+        lines.extend(["", "### Improvements", *(f"- {item}" for item in delta["improvements"])])
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_regression_report(
+    baseline: RunResult,
+    candidate: RunResult,
+    out_dir: Path,
+) -> tuple[Path, Path, dict[str, Any]]:
+    """Write `regression.md` and `regression.json` into `out_dir` and return delta dict."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    delta = compute_run_delta(baseline, candidate)
+    md_path = out_dir / "regression.md"
+    json_path = out_dir / "regression.json"
+
+    md_path.write_text(render_regression_markdown(baseline, candidate), encoding="utf-8")
+    payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "delta": delta,
+        "baseline": baseline.to_dict(),
+        "candidate": candidate.to_dict(),
+    }
+    json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return md_path, json_path, delta

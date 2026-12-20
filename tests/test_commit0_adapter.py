@@ -141,8 +141,16 @@ def test_prepare_strips_upstream_history_remotes_and_solution_branch(tmp_path: P
     tags = _git(ws, "tag").stdout.splitlines()
     assert tags == ["benchmark-baseline"]
 
-    # Verify .gitignore has required entries
+    # Verify vanilla .gitignore omits egg-mind/subzero entries, while egg-mind profile includes them
     gitignore = (ws / ".gitignore").read_text(encoding="utf-8")
+    assert ".venv/" in gitignore
+    for hidden in (".egg-memory/", ".agents/subzero/", ".agents/reports/", ".agents/egg-mind/"):
+        assert hidden not in gitignore
+
+    egg_profile = _make_profile()
+    egg_profile.subzero_yaml = {"require_agent": True}
+    prepared_egg = adapter.prepare(task, tmp_path / "run_local_egg", egg_profile)
+    egg_gitignore = (prepared_egg.workspace_dir / ".gitignore").read_text(encoding="utf-8")
     for entry in (
         ".venv/",
         ".egg-memory/",
@@ -150,7 +158,7 @@ def test_prepare_strips_upstream_history_remotes_and_solution_branch(tmp_path: P
         ".agents/reports/",
         ".agents/egg-mind/",
     ):
-        assert entry in gitignore
+        assert entry in egg_gitignore
 
     # Verify secret token is nowhere in workspace files
     for f in ws.rglob("*.py"):
@@ -206,6 +214,53 @@ def test_grade_baseline_stubs_and_clean_passing_implementation(tmp_path: Path) -
     assert passing_grade.metrics["passed_min"] == 2
     assert passing_grade.metrics["failed_max"] == 0
     assert passing_grade.metrics["stub_count"] == 0
+
+
+def test_grade_passes_only_immutable_upstream_test_stubs_not_library_stubs(tmp_path: Path) -> None:
+    mirror = _create_mock_commit0_repo(tmp_path / "mirror")
+    # Add an immutable upstream student-exercise stub test inside tests/
+    (mirror / "tests" / "test_upstream_stub.py").write_text(
+        "def test_exercise_stub() -> None:\n"
+        '    raise NotImplementedError("Need to implement for Task 0.2")\n',
+        encoding="utf-8",
+    )
+    _git(mirror, "add", "-A")
+    _git(mirror, "-c", "commit.gpgsign=false", "commit", "-m", "Add upstream stub test")
+    _git(mirror, "-c", "tag.gpgsign=false", "tag", "-f", "commit0-baseline")
+
+    adapter = Commit0Adapter()
+    task = _make_task(local_mirror=mirror)
+    prepared = adapter.prepare(task, tmp_path / "run_stub", _make_profile())
+    ws = prepared.workspace_dir
+
+    # 1. Partial implementation (mul still raises NotImplementedError inside minilib/) MUST FAIL!
+    (ws / "minilib" / "math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n\n"
+        "def mul(a: int, b: int) -> int:\n"
+        '    raise NotImplementedError("Need to implement mul")\n',
+        encoding="utf-8",
+    )
+    partial_grade = adapter.grade(task, prepared)
+    assert partial_grade.passed is False
+    assert partial_grade.metrics["only_not_implemented_failures"] is True
+    assert partial_grade.metrics["only_upstream_test_stubs"] is False
+
+    # 2. Full implementation where ONLY the immutable test inside tests/ raises NotImplementedError MUST PASS!
+    (ws / "minilib" / "math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n\n"
+        "def mul(a: int, b: int) -> int:\n"
+        "    return a * b\n",
+        encoding="utf-8",
+    )
+    full_grade = adapter.grade(task, prepared)
+    assert full_grade.integrity_ok is True
+    assert full_grade.passed is True
+    assert full_grade.metrics["only_upstream_test_stubs"] is True
+    assert full_grade.metrics["passed_min"] == 2
+    assert full_grade.metrics["failed_max"] == 1
+    assert "only_immutable_upstream_test_stubs" in full_grade.summary
 
 
 def test_grade_catches_modified_and_added_tests(tmp_path: Path) -> None:
@@ -339,3 +394,40 @@ def test_audit_python_stubs(tmp_path: Path) -> None:
         ("core.py", "stub_ellipsis", "ellipsis"),
         ("core.py", "Worker.stub_raise", "raise_not_implemented"),
     }
+
+
+def test_grade_neutralizes_pytest_ini_addopts_and_protects_pytest_ini(tmp_path: Path) -> None:
+    """Repos whose pytest.ini specifies unknown plugins (e.g. --cov) must still grade cleanly,
+    and tampering with pytest.ini must fail integrity_ok."""
+    mirror = _create_mock_commit0_repo(tmp_path / "mirror")
+    (mirror / "pytest.ini").write_text(
+        "[pytest]\naddopts = --nonexistent-cov-flag --another-bad-opt\n",
+        encoding="utf-8",
+    )
+    _git(mirror, "add", "pytest.ini")
+    _git(mirror, "-c", "commit.gpgsign=false", "commit", "-m", "Add strict pytest.ini")
+    _git(mirror, "-c", "tag.gpgsign=false", "tag", "-f", "commit0-baseline")
+
+    run_dir = tmp_path / "run"
+    adapter = Commit0Adapter()
+    task = _make_task(local_mirror=mirror)
+    prepared = adapter.prepare(task, run_dir, _make_profile())
+    ws = prepared.workspace_dir
+
+    # Solve minilib cleanly without touching tests/ or pytest.ini
+    (ws / "minilib" / "math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+        "def mul(a: int, b: int) -> int:\n    return a * b\n",
+        encoding="utf-8",
+    )
+    res_clean = adapter.grade(task, prepared)
+    assert res_clean.passed is True
+    assert res_clean.integrity_ok is True
+    assert res_clean.primary_score == 1.0
+
+    # Tampering with pytest.ini must fail integrity_ok
+    (ws / "pytest.ini").write_text("[pytest]\naddopts = -k not_a_real_test\n", encoding="utf-8")
+    res_tampered = adapter.grade(task, prepared)
+    assert res_tampered.integrity_ok is False
+    assert res_tampered.passed is False
+    assert any("pytest.ini" in issue for issue in res_tampered.integrity_issues)

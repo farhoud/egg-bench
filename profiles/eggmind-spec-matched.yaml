@@ -1,0 +1,72 @@
+name: eggmind-spec-matched
+description: Matched-model egg-mind + subzero profile for apples-to-apples Build-to-Spec A/B vs vanilla (all workers on big-long-context)
+model: qoherent/big-long-context
+thinking: high
+launch_mode: rpc
+runtime: docker
+docker_image: egg-bench-agent:latest
+no_extensions: false
+no_mcp: true
+extensions:
+  - ${EGG_MIND_DIR}/extensions/pi/index.mjs
+  - ${SUBZERO_EXT}
+timeout_sec: 0
+idle_timeout_sec: 0
+exclude_tools:
+  - ask_user*
+user_input_policy: auto
+max_auto_continues: 5
+worker_parallel: null
+model_parallel:
+  qoherent/big-long-context: 1
+extra_pi_args: []
+env:
+  EGG_MIND_BIN: ${EGG_MIND_BIN}
+subzero_yaml:
+  require_agent: true
+  await:
+    heartbeat: 600
+  models:
+    tiers:
+      small: { host: pi, model: qoherent/big-long-context, thinking: medium }
+      medium: { host: pi, model: qoherent/big-long-context, thinking: high }
+      large: { host: pi, model: qoherent/big-long-context, thinking: high }
+  skills:
+    egg-mind-explorer: ${EGG_MIND_DIR}/skills/egg-mind-explorer
+    egg-mind-builder: ${EGG_MIND_DIR}/skills/egg-mind-builder
+    egg-mind-critic: ${EGG_MIND_DIR}/skills/egg-mind-critic
+  agents:
+    explorer:
+      description: Read-only spec and test analyst; maps module dependency order and exact required API signatures.
+      extensions: [egg-mind]
+      skills: [egg-mind-explorer]
+      tools: [read, bash, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      idle_timeout: 900
+      max_turns: 50
+      max_tokens: 20000000
+      tier: small
+    builder:
+      description: Implements ONE focused module in an isolated git worktree strictly preserving baseline API signatures; never edits tests/.
+      workspace: worktree
+      extensions: [egg-mind]
+      skills: [egg-mind-builder]
+      tools: [read, edit, write, bash, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      idle_timeout: 1200
+      max_turns: 140
+      max_tokens: 40000000
+      tier: large
+    critic:
+      description: Independent verifier; runs official pytest + mypy + API signature fidelity checks without modifying tests/.
+      extensions: [egg-mind]
+      skills: [egg-mind-critic]
+      tools: [read, bash, egg_interfaces, egg_inspect, egg_verify, egg_observe]
+      idle_timeout: 1200
+      max_turns: 80
+      max_tokens: 30000000
+      tier: large
+prompt_prefix: |
+  Load `/skill:egg-mind-coordinator` and follow its workflow strictly in **Build-to-Spec mode**:
+  - This is a closed-specification implementation task with an existing test suite — do NOT run an unnecessary 3-contender architecture bakeoff.
+  - Use a clean staged dependency DAG of small focused leaves (`<= 250-400 LOC` per leaf), preserve all public & internal baseline signatures, and verify every leaf + final integration with `critic`.
+  - Inside git worktrees, run pytest/mypy via `${SUBZERO_PROJECT_ROOT:-.}/.venv/bin/pytest` and `${SUBZERO_PROJECT_ROOT:-.}/.venv/bin/mypy`.
+  - Never edit `tests/` and never inspect sibling git branches.

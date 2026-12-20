@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 
 import pytest
 import yaml
@@ -19,13 +20,18 @@ from egg_bench.docker_runtime import (
     CONTAINER_SESSIONS,
     CONTAINER_SUBZERO_EXT,
     CONTAINER_WORKSPACE,
+    build_docker_image,
     build_docker_pi_command,
+    check_subzero_package_freshness,
     docker_user_args,
     dockerize_profile,
+    egg_mind_image_tag,
     load_dotenv,
     parse_dotenv_text,
     prepare_isolated_pi_agent_dir,
+    read_subzero_package_version,
     resolve_docker_extra_hosts,
+    resolve_egg_mind_git_ref,
     resolve_runtime_env,
     rewrite_loopback_url_for_docker,
     stage_docker_build_context,
@@ -158,13 +164,16 @@ def test_dockerize_profile_and_build_docker_pi_command_never_exposes_secrets(
     idx = cmd.index("QOHERENT_API_KEY")
     assert cmd[idx - 1] == "-e"
 
-    # Inner pi command loads container egg-mind + subzero + coordinator skill
+    # Inner pi command loads container egg-mind + subzero + coordinator skill, and gets EGG_MIND_* env
     assert f"{CONTAINER_EGG_MIND_DIR}/extensions/pi/index.mjs" in cmd
     assert CONTAINER_SUBZERO_EXT in cmd
     assert f"{CONTAINER_EGG_MIND_DIR}/skills/egg-mind-coordinator" in cmd
     assert "--no-skills" not in cmd
+    assert f"EGG_MIND_DIR={CONTAINER_EGG_MIND_DIR}" in cmd
+    assert f"EGG_MIND_BIN={CONTAINER_EGG_MIND_BIN}" in cmd
+    assert "EGG_BENCH_ISOLATE_VANILLA=1" not in cmd
 
-    # Vanilla gets --no-skills and zero benchmark extensions
+    # Vanilla gets --no-skills, zero benchmark extensions, zero EGG_MIND_* env, and tmpfs masks
     v_cmd, _, _ = build_docker_pi_command(
         profile=vanilla,
         task=task,
@@ -180,6 +189,11 @@ def test_dockerize_profile_and_build_docker_pi_command_never_exposes_secrets(
     assert "--no-skills" in v_cmd
     assert CONTAINER_SUBZERO_EXT not in v_cmd
     assert f"{CONTAINER_EGG_MIND_DIR}/extensions/pi/index.mjs" not in v_cmd
+    assert not any(a.startswith("EGG_MIND_") or a.startswith("SUBZERO_") for a in v_cmd)
+    assert "EGG_BENCH_ISOLATE_VANILLA=1" in v_cmd
+    assert f"{CONTAINER_EGG_MIND_DIR}:ro,size=1m" in v_cmd
+    assert "/opt/subzero:ro,size=1m" in v_cmd
+    assert "/etc/egg-bench:ro,size=1m" in v_cmd
 
 
 def test_stage_docker_build_context_and_cli_dry_run(
@@ -327,3 +341,93 @@ def test_linux_non_root_uid_mapping_and_loopback_rewrite(
     assert "--network" in cmd and "host" in cmd
     assert not any(a.startswith("--add-host=") for a in cmd)
     assert sub_env["QOHERENT_BASE_URL"] == "http://127.0.0.1:4000/v1"
+
+
+def test_subzero_package_version_and_staleness_detection(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "subzero-repo"
+    pkg_dir = repo_dir / "dist-pi-package"
+    (pkg_dir / "dist").mkdir(parents=True)
+    (repo_dir / "package.json").write_text('{"name": "subzero", "version": "0.2.0-preview.3"}\n', encoding="utf-8")
+    (pkg_dir / "package.json").write_text('{"name": "subzero-pi", "version": "0.1.0-preview.1"}\n', encoding="utf-8")
+    (pkg_dir / "dist" / "pi-extension.js").write_text("// old\n", encoding="utf-8")
+
+    assert read_subzero_package_version(pkg_dir) == "0.1.0-preview.1"
+    warn = check_subzero_package_freshness(pkg_dir)
+    assert warn is not None and "0.1.0-preview.1" in warn and "0.2.0-preview.3" in warn
+
+    # Once rebuilt to matching version, freshness check passes cleanly
+    (pkg_dir / "package.json").write_text('{"name": "subzero-pi", "version": "0.2.0-preview.3"}\n', encoding="utf-8")
+    assert read_subzero_package_version(pkg_dir) == "0.2.0-preview.3"
+    assert check_subzero_package_freshness(pkg_dir) is None
+
+
+def test_stage_and_tag_egg_mind_git_ref_without_mutating_working_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_egg = tmp_path / "egg-mind"
+    (fake_egg / "src").mkdir(parents=True)
+    (fake_egg / "kernel").mkdir(parents=True)
+    (fake_egg / "extensions" / "pi").mkdir(parents=True)
+    (fake_egg / "skills" / "egg-mind-coordinator").mkdir(parents=True)
+    (fake_egg / "Cargo.toml").write_text('[package]\nname = "egg_mind"\nversion = "0.1.0"\n', encoding="utf-8")
+    (fake_egg / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (fake_egg / "kernel" / "egg_mind.egg").write_text("; kernel\n", encoding="utf-8")
+    (fake_egg / "extensions" / "pi" / "index.mjs").write_text("export default () => {};\n", encoding="utf-8")
+    (fake_egg / "skills" / "egg-mind-coordinator" / "SKILL.md").write_text("# main skill\n", encoding="utf-8")
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(fake_egg), *args], check=True, capture_output=True)
+
+    _git("init", "-b", "main")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    _git("add", ".")
+    _git("commit", "-m", "main commit")
+
+    _git("checkout", "-b", "feat/lean-spec")
+    (fake_egg / "skills" / "egg-mind-coordinator" / "SKILL.md").write_text("# feat lean skill\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "feat commit")
+
+    # Switch back to main and leave an uncommitted dirty edit on main
+    _git("checkout", "main")
+    (fake_egg / "skills" / "egg-mind-coordinator" / "SKILL.md").write_text("# dirty main\n", encoding="utf-8")
+
+    fake_sz = tmp_path / "subzero" / "dist-pi-package"
+    (fake_sz / "dist").mkdir(parents=True)
+    (fake_sz / "package.json").write_text('{"name": "subzero-pi", "version": "0.2.0-preview.3"}\n', encoding="utf-8")
+    (fake_sz / "dist" / "pi-extension.js").write_text("// bundle\n", encoding="utf-8")
+
+    monkeypatch.setenv("EGG_MIND_DIR", str(fake_egg))
+    monkeypatch.setenv("SUBZERO_DIR", str(tmp_path / "subzero"))
+    monkeypatch.delenv("SUBZERO_EXT", raising=False)
+
+    info = resolve_egg_mind_git_ref(fake_egg, ref="feat/lean-spec")
+    assert info["ref"] == "feat/lean-spec"
+    assert info["dirty"] is False
+    assert len(str(info["short_sha"])) == 7
+
+    tag = egg_mind_image_tag("feat/lean-spec", str(info["sha"]))
+    assert tag == f"egg-bench-agent:eggmind-feat-lean-spec-{info['short_sha']}"
+    tag_with_sz = egg_mind_image_tag("feat/lean-spec", str(info["sha"]), subzero_sha="f3ec1b799999")
+    assert tag_with_sz == f"egg-bench-agent:eggmind-feat-lean-spec-{info['short_sha']}-sz-f3ec1b7"
+
+    # Staging from feat/lean-spec exports the branch content without touching dirty main!
+    staged = stage_docker_build_context(
+        tmp_path / "ctx_feat",
+        root=repo_root(),
+        use_local_reggiellm=False,
+        egg_mind_ref="feat/lean-spec",
+    )
+    assert (staged / "egg-mind" / "skills" / "egg-mind-coordinator" / "SKILL.md").read_text(encoding="utf-8") == "# feat lean skill\n"
+    assert (fake_egg / "skills" / "egg-mind-coordinator" / "SKILL.md").read_text(encoding="utf-8") == "# dirty main\n"
+
+    # build_docker_image auto-tags with ref + sha in dry_run
+    cmd = build_docker_image(
+        use_local_reggiellm=False,
+        dry_run=True,
+        root=repo_root(),
+        egg_mind_ref="feat/lean-spec",
+    )
+    assert tag in cmd

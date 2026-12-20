@@ -16,16 +16,22 @@ exclude_tools:
   - ask_user*
 user_input_policy: auto
 max_auto_continues: 5
-worker_parallel: 1
+worker_parallel: null
 model_parallel:
   qoherent/big-long-context: 1
-  qoherent/qwen3.8-27b: 1
   qoherent/qwen3.8-flash-next: 2
 extra_pi_args: []
 env:
   EGG_MIND_BIN: ${EGG_MIND_BIN}
 subzero_yaml:
   require_agent: true
+  await:
+    heartbeat: 600
+  models:
+    tiers:
+      small: { host: pi, model: qoherent/qwen3.8-flash-next, thinking: medium }
+      medium: { host: pi, model: qoherent/qwen3.8-flash-next, thinking: high }
+      large: { host: pi, model: qoherent/big-long-context, thinking: high }
   skills:
     egg-mind-explorer: ${EGG_MIND_DIR}/skills/egg-mind-explorer
     egg-mind-builder: ${EGG_MIND_DIR}/skills/egg-mind-builder
@@ -35,20 +41,29 @@ subzero_yaml:
       description: Read-only spec, codebase, and dataset analyst; maps interfaces, failure modes, and risks.
       extensions: [egg-mind]
       skills: [egg-mind-explorer]
-      tools: [read, bash, egg_next_step, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      tools: [read, bash, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      idle_timeout: 900
+      max_turns: 50
+      max_tokens: 20000000
       tier: small
     builder:
       description: Implements ONE focused module or leaf in an isolated git worktree against contracts and tests; cannot self-verify.
       workspace: worktree
       extensions: [egg-mind]
       skills: [egg-mind-builder]
-      tools: [read, edit, write, bash, egg_next_step, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      tools: [read, edit, write, bash, egg_interfaces, egg_inspect, egg_submit, egg_observe]
+      idle_timeout: 1800
+      max_turns: 140
+      max_tokens: 40000000
       tier: medium
     critic:
       description: Independent verifier and benchmark evaluator; runs test suites, multi-seed eval_replicate, and strict checks.
       extensions: [egg-mind]
       skills: [egg-mind-critic]
-      tools: [read, bash, egg_next_step, egg_interfaces, egg_inspect, egg_verify, egg_observe]
+      tools: [read, bash, egg_interfaces, egg_inspect, egg_verify, egg_observe]
+      idle_timeout: 1800
+      max_turns: 80
+      max_tokens: 30000000
       tier: medium
 prompt_prefix: |
   Load `/skill:egg-mind-coordinator` and follow its workflow strictly.

@@ -28,7 +28,7 @@ def test_all_shipped_profiles_load_and_validate() -> None:
     root = repo_root()
     profiles = list_profiles(root=root)
     names = {p.name for p in profiles}
-    assert {"vanilla", "eggmind", "eggmind-spec"}.issubset(names)
+    assert {"vanilla", "eggmind", "eggmind-spec", "eggmind-spec-matched"}.issubset(names)
 
     for profile in profiles:
         assert profile.name
@@ -40,6 +40,37 @@ def test_all_shipped_profiles_load_and_validate() -> None:
         for k, v in profile.model_parallel.items():
             assert k
             assert v >= 1
+        if profile.subzero_yaml is not None:
+            # Subzero 0.2.0-preview.3+: explicit heartbeat and per-agent containment guardrails
+            await_cfg = profile.subzero_yaml.get("await") or {}
+            assert int(await_cfg.get("heartbeat", 0)) >= 60, (
+                f"{profile.name}.subzero_yaml.await.heartbeat must be configured (>= 60s)"
+            )
+            # Workers must never be granted `egg_next_step` (coordinator-only) and must have runaway caps
+            agents = profile.subzero_yaml.get("agents") or {}
+            for agent_name, agent_cfg in agents.items():
+                tools = agent_cfg.get("tools") or []
+                assert "egg_next_step" not in tools, (
+                    f"{profile.name}.{agent_name} must not expose coordinator-only egg_next_step"
+                )
+                assert int(agent_cfg.get("idle_timeout", 0)) > 0, (
+                    f"{profile.name}.{agent_name} must set positive idle_timeout"
+                )
+                assert int(agent_cfg.get("max_turns", 0)) > 0, (
+                    f"{profile.name}.{agent_name} must set positive max_turns"
+                )
+                assert int(agent_cfg.get("max_tokens", 0)) > 0, (
+                    f"{profile.name}.{agent_name} must set positive max_tokens"
+                )
+            # Every model_parallel key must correspond to profile.model or a declared tier model
+            tiers = (profile.subzero_yaml.get("models") or {}).get("tiers") or {}
+            declared_models = {profile.model} | {
+                str(cfg["model"]) for cfg in tiers.values() if isinstance(cfg, dict) and cfg.get("model")
+            }
+            for mp_model in profile.model_parallel:
+                assert mp_model in declared_models, (
+                    f"{profile.name}.model_parallel has stale undeclared model {mp_model!r}"
+                )
         # Reload by short name
         reloaded = load_profile(profile.name, root=root)
         assert reloaded.name == profile.name
@@ -54,9 +85,21 @@ def test_all_shipped_profiles_load_and_validate() -> None:
 
     eggmind = load_profile("eggmind", root=root)
     assert eggmind.launch_mode == "rpc"
-    assert eggmind.worker_parallel == 1
+    assert eggmind.worker_parallel is None
+    assert eggmind.model_parallel == {
+        "qoherent/big-long-context": 1,
+        "qoherent/qwen3.8-flash-next": 2,
+    }
     assert eggmind.subzero_yaml is not None
     assert "agents" in eggmind.subzero_yaml
+
+    matched = load_profile("eggmind-spec-matched", root=root)
+    assert matched.model == vanilla.model
+    assert matched.worker_parallel is None
+    assert matched.model_parallel == {"qoherent/big-long-context": 1}
+    assert matched.subzero_yaml is not None
+    assert matched.subzero_yaml["agents"]["builder"]["tier"] == "large"
+    assert matched.subzero_yaml["agents"]["critic"]["tier"] == "large"
 
 
 def test_all_shipped_tasks_load_and_validate() -> None:
@@ -76,6 +119,11 @@ def test_all_shipped_tasks_load_and_validate() -> None:
         assert task.suite in VALID_SUITES
         assert task.prompt.strip()
         assert task.timeout_sec >= 0
+        # Shared task prompts must stay profile-neutral (never hint at egg-mind/subzero to vanilla arms!)
+        lower_prompt = task.prompt.lower()
+        assert "egg-mind" not in lower_prompt and "egg_verify" not in lower_prompt and "subzero" not in lower_prompt, (
+            f"Task {task.id} prompt leaks egg-mind/subzero hint into shared task prompt"
+        )
         reloaded = load_task(task.id, root=root)
         assert reloaded.id == task.id
         assert reloaded.suite == task.suite
@@ -172,13 +220,22 @@ def test_portable_template_expansion_and_env_overrides(
     fake_bench.mkdir()
     fake_egg.mkdir()
 
-    for var in ("EGG_BENCH_ROOT", "EGG_MIND_DIR", "EGG_MIND_BIN", "SUBZERO_DIR", "SUBZERO_EXT", "MINITORCH_MIRROR"):
+    for var in (
+        "EGG_BENCH_ROOT",
+        "EGG_MIND_DIR",
+        "EGG_MIND_BIN",
+        "SUBZERO_DIR",
+        "SUBZERO_EXT",
+        "MINITORCH_MIRROR",
+        "MLE_BENCH_DATA_DIR",
+    ):
         monkeypatch.delenv(var, raising=False)
 
     # 1) Sibling discovery works with zero env vars
     vars_map = default_path_vars(root=fake_bench)
     assert Path(vars_map["EGG_MIND_DIR"]) == fake_egg.resolve()
     assert Path(vars_map["SUBZERO_EXT"]) == fake_ext.resolve()
+    assert Path(vars_map["MLE_BENCH_DATA_DIR"]) == (fake_bench / ".cache" / "mle-bench").resolve()
     assert expand_template("${MINITORCH_MIRROR:-../minitorch-commit0}", vars_map) == "../minitorch-commit0"
 
     # 2) Explicit env overrides take precedence for profiles and tasks
@@ -186,10 +243,12 @@ def test_portable_template_expansion_and_env_overrides(
     custom_bin = tmp_path / "bin" / "egg_mind"
     custom_ext = tmp_path / "custom-subzero" / "pi-extension.js"
     custom_mirror = tmp_path / "mirrors" / "minitorch"
+    custom_mle = tmp_path / "custom-mle-cache"
     monkeypatch.setenv("EGG_MIND_DIR", str(custom_egg))
     monkeypatch.setenv("EGG_MIND_BIN", str(custom_bin))
     monkeypatch.setenv("SUBZERO_EXT", str(custom_ext))
     monkeypatch.setenv("MINITORCH_MIRROR", str(custom_mirror))
+    monkeypatch.setenv("MLE_BENCH_DATA_DIR", str(custom_mle))
 
     eggmind = load_profile("eggmind", root=repo_root())
     assert Path(eggmind.extensions[0]) == (custom_egg / "extensions" / "pi" / "index.mjs").resolve()
@@ -210,6 +269,10 @@ def test_portable_template_expansion_and_env_overrides(
 
     task = load_task("commit0/minitorch", root=repo_root())
     assert Path(task.raw["local_mirror"]) == custom_mirror.resolve()
+
+    mle_task = load_task("mle_bench/spaceship-titanic", root=repo_root())
+    assert Path(mle_task.raw["data_dir"]) == (custom_mle / "spaceship-titanic").resolve()
+    assert mle_task.raw["auto_prepare"] is True
 
 
 def test_no_hardcoded_personal_paths_in_repo() -> None:

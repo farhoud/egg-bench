@@ -19,12 +19,20 @@ import uuid
 import yaml
 
 from egg_bench.adapters.base import BenchmarkAdapter
+from egg_bench.config import default_path_vars
 from egg_bench.docker_runtime import (
+    DEFAULT_DOCKER_IMAGE,
+    _locate_subzero_package_dir,
     build_docker_pi_command,
     dockerize_profile,
+    ensure_egg_mind_ref_image,
+    export_egg_mind_ref,
     force_remove_container,
     prepare_isolated_pi_agent_dir,
+    read_subzero_package_version,
+    resolve_egg_mind_git_ref,
     resolve_runtime_env,
+    resolve_subzero_git_info,
 )
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, RunResult, TaskSpec
 from egg_bench.reporting import render_ab_markdown
@@ -80,6 +88,7 @@ def apply_parallelism_overrides(
     docker_network: str | None = None,
     env_file: str | None = None,
     docker_env: dict[str, str] | None = None,
+    egg_mind_ref: str | None = None,
 ) -> AgentProfile:
     """Return a copy of `profile` with CLI overrides applied and validated."""
     if worker_parallel is not None:
@@ -146,6 +155,8 @@ def apply_parallelism_overrides(
         for k, v in docker_env.items():
             merged_denv[str(k)] = str(v)
         updated.docker_env = merged_denv
+    if egg_mind_ref is not None and egg_mind_ref.strip():
+        updated.egg_mind_ref = egg_mind_ref.strip()
     return updated
 
 
@@ -708,6 +719,81 @@ def _allocate_run_dir(runs_root: Path, task: TaskSpec, profile: AgentProfile) ->
         return candidate_id, candidate_dir
 
 
+def _rewrite_host_profile_for_egg_mind_dir(profile: AgentProfile, exported_egg_dir: Path) -> AgentProfile:
+    """Rewire a host-runtime profile's egg-mind extension and skills paths to an exported snapshot."""
+    updated = copy.deepcopy(profile)
+    new_exts: list[str] = []
+    for ext in updated.extensions or []:
+        norm = ext.replace("\\", "/")
+        if "egg-mind" in norm and norm.endswith("index.mjs"):
+            new_exts.append(str((exported_egg_dir / "extensions" / "pi" / "index.mjs").resolve()))
+        else:
+            new_exts.append(ext)
+    updated.extensions = new_exts
+
+    if isinstance(updated.subzero_yaml, dict):
+        sz = copy.deepcopy(updated.subzero_yaml)
+        skills = sz.get("skills")
+        if isinstance(skills, dict):
+            rewritten_skills: dict[str, object] = {}
+            for k, v in skills.items():
+                sv = str(v)
+                norm = sv.replace("\\", "/").rstrip("/")
+                base = Path(norm).name if "/" in norm else str(k)
+                if base.startswith("egg-mind-") or "egg-mind" in norm:
+                    rewritten_skills[str(k)] = str((exported_egg_dir / "skills" / base).resolve())
+                else:
+                    rewritten_skills[str(k)] = v
+            sz["skills"] = rewritten_skills
+        updated.subzero_yaml = sz
+    return updated
+
+
+def _collect_provenance(profile: AgentProfile, egg_git_info: dict[str, object] | None = None) -> dict[str, object]:
+    """Capture git/package provenance for `result.json` (best-effort, never fails a run)."""
+    prov: dict[str, object] = {
+        "runtime": (profile.runtime or "host").strip().lower(),
+        "model": profile.model,
+        "thinking": profile.thinking,
+    }
+    if prov["runtime"] == "docker":
+        prov["docker_image"] = profile.docker_image
+
+    vars_map = default_path_vars()
+    git_info = egg_git_info
+    if git_info is None:
+        try:
+            git_info = resolve_egg_mind_git_ref(Path(vars_map["EGG_MIND_DIR"]), ref=profile.egg_mind_ref)
+        except Exception:
+            git_info = None
+    if git_info:
+        if git_info.get("ref"):
+            prov["egg_mind_ref"] = git_info["ref"]
+        if git_info.get("sha"):
+            prov["egg_mind_sha"] = git_info["sha"]
+        if git_info.get("short_sha"):
+            prov["egg_mind_short_sha"] = git_info["short_sha"]
+        prov["egg_mind_dirty"] = bool(git_info.get("dirty", False))
+
+    try:
+        sz_pkg = _locate_subzero_package_dir(vars_map)
+        sz_ver = read_subzero_package_version(sz_pkg)
+        if sz_ver:
+            prov["subzero_version"] = sz_ver
+        sz_git = resolve_subzero_git_info(sz_pkg)
+        if sz_git.get("ref"):
+            prov["subzero_ref"] = sz_git["ref"]
+        if sz_git.get("sha"):
+            prov["subzero_sha"] = sz_git["sha"]
+        if sz_git.get("short_sha"):
+            prov["subzero_short_sha"] = sz_git["short_sha"]
+        if sz_git.get("sha"):
+            prov["subzero_dirty"] = bool(sz_git.get("dirty", False))
+    except Exception:
+        pass
+    return prov
+
+
 def execute_single_run(
     task: TaskSpec,
     profile: AgentProfile,
@@ -726,29 +812,51 @@ def execute_single_run(
     session_dir.mkdir(parents=True, exist_ok=True)
 
     started_at = datetime.now(timezone.utc).isoformat()
-    prepared = adapter.prepare(task, run_dir, profile)
+    active_profile = copy.deepcopy(profile)
+    egg_git_info: dict[str, object] | None = None
+    extra_ref_notes: list[str] = []
+
+    if active_profile.egg_mind_ref and active_profile.egg_mind_ref.strip():
+        ref_str = active_profile.egg_mind_ref.strip()
+        runtime = (active_profile.runtime or "host").strip().lower()
+        if runtime == "docker":
+            if active_profile.docker_image in {"", DEFAULT_DOCKER_IMAGE}:
+                ref_tag, egg_git_info = ensure_egg_mind_ref_image(ref_str, dry_run=dry_run)
+                active_profile.docker_image = ref_tag
+            else:
+                vars_map = default_path_vars()
+                egg_git_info = resolve_egg_mind_git_ref(Path(vars_map["EGG_MIND_DIR"]), ref=ref_str)
+        else:
+            vars_map = default_path_vars()
+            egg_dir = Path(vars_map["EGG_MIND_DIR"])
+            egg_git_info = resolve_egg_mind_git_ref(egg_dir, ref=ref_str)
+            exported_dir = export_egg_mind_ref(egg_dir, str(egg_git_info["sha"]), run_dir / "egg-mind-ref")
+            active_profile = _rewrite_host_profile_for_egg_mind_dir(active_profile, exported_dir)
+        extra_ref_notes.append(f"egg_mind_ref={ref_str}@{egg_git_info.get('short_sha') or '?'}")
+
+    prepared = adapter.prepare(task, run_dir, active_profile)
 
     try:
-        full_prompt = compose_prompt(profile, task, prepared)
-        effective_timeout = resolve_effective_timeout(profile.timeout_sec, task.timeout_sec)
-        notes: list[str] = []
+        full_prompt = compose_prompt(active_profile, task, prepared)
+        effective_timeout = resolve_effective_timeout(active_profile.timeout_sec, task.timeout_sec)
+        notes: list[str] = list(extra_ref_notes)
         exec_stats: dict[str, object] = {}
 
         if adapter.supports_host_pi():
             pi_agent_dir = run_dir / "pi-agent"
-            runtime = (profile.runtime or "host").strip().lower()
+            runtime = (active_profile.runtime or "host").strip().lower()
             container_name: str | None = None
 
             if runtime == "docker":
-                prepare_isolated_pi_agent_dir(pi_agent_dir, profile, runtime="docker")
-                docker_profile = dockerize_profile(profile)
+                prepare_isolated_pi_agent_dir(pi_agent_dir, active_profile, runtime="docker")
+                docker_profile = dockerize_profile(active_profile)
                 write_subzero_config(prepared.workspace_dir, docker_profile)
                 runtime_env, forwarded_keys = resolve_runtime_env(
-                    profile,
+                    active_profile,
                     require_key=not dry_run,
                 )
                 cmd, env, container_name = build_docker_pi_command(
-                    profile=profile,
+                    profile=active_profile,
                     task=task,
                     run_id=run_id,
                     workspace_dir=prepared.workspace_dir,
@@ -759,12 +867,12 @@ def execute_single_run(
                     runtime_env=runtime_env,
                     forwarded_keys=forwarded_keys,
                 )
-                notes.append(f"runtime=docker ({profile.docker_image})")
+                notes.append(f"runtime=docker ({active_profile.docker_image})")
             else:
-                prepare_isolated_pi_agent_dir(pi_agent_dir, profile, runtime="host")
-                write_subzero_config(prepared.workspace_dir, profile)
-                cmd = build_pi_command(profile, session_dir, full_prompt)
-                runtime_env, _ = resolve_runtime_env(profile, require_key=False)
+                prepare_isolated_pi_agent_dir(pi_agent_dir, active_profile, runtime="host")
+                write_subzero_config(prepared.workspace_dir, active_profile)
+                cmd = build_pi_command(active_profile, session_dir, full_prompt)
+                runtime_env, _ = resolve_runtime_env(active_profile, require_key=False)
                 env = dict(os.environ)
                 env.update(runtime_env)
                 env["PI_CODING_AGENT_DIR"] = str(pi_agent_dir)
@@ -784,22 +892,22 @@ def execute_single_run(
                     cwd=prepared.workspace_dir,
                     env=env,
                     timeout_sec=effective_timeout,
-                    launch_mode=profile.launch_mode,
+                    launch_mode=active_profile.launch_mode,
                     prompt=full_prompt,
                     log_path=run_dir / "pi.log",
-                    user_input_policy=profile.user_input_policy,
-                    max_auto_continues=profile.max_auto_continues,
+                    user_input_policy=active_profile.user_input_policy,
+                    max_auto_continues=active_profile.max_auto_continues,
                     stats_out=exec_stats,
                     container_name=container_name,
-                    idle_timeout_sec=profile.idle_timeout_sec,
+                    idle_timeout_sec=active_profile.idle_timeout_sec,
                     activity_paths=activity_paths,
                 )
         else:
-            cmd = build_pi_command(profile, session_dir, full_prompt)
+            cmd = build_pi_command(active_profile, session_dir, full_prompt)
             exec_info = adapter.execute_agent(
                 task,
                 prepared,
-                profile,
+                active_profile,
                 effective_timeout,
                 dry_run=dry_run,
             ) or {}
@@ -824,14 +932,14 @@ def execute_single_run(
         if timed_out:
             t_reason = exec_stats.get("timeout_reason")
             if t_reason == "idle_timeout":
-                notes.append(f"idle_timeout={profile.idle_timeout_sec}s")
+                notes.append(f"idle_timeout={active_profile.idle_timeout_sec}s")
             elif effective_timeout > 0:
                 notes.append(f"wall_timeout={effective_timeout}s")
 
         ui_requests_handled = int(exec_stats.get("ui_requests_handled", 0) or 0)
         auto_continues_used = int(exec_stats.get("auto_continues_used", 0) or 0)
         if ui_requests_handled > 0:
-            notes.append(f"ui_requests_handled={ui_requests_handled} (policy={profile.user_input_policy})")
+            notes.append(f"ui_requests_handled={ui_requests_handled} (policy={active_profile.user_input_policy})")
         if auto_continues_used > 0:
             reasons = ",".join(str(x) for x in (exec_stats.get("auto_continue_reasons") or []))
             notes.append(f"auto_continues={auto_continues_used} ({reasons})")
@@ -852,15 +960,16 @@ def execute_single_run(
         telemetry = collect_telemetry(
             session_dir,
             prepared.workspace_dir,
-            egg_mind_bin=profile.env.get("EGG_MIND_BIN"),
+            egg_mind_bin=active_profile.env.get("EGG_MIND_BIN"),
         )
         finished_at = datetime.now(timezone.utc).isoformat()
+        provenance = _collect_provenance(active_profile, egg_git_info=egg_git_info)
 
         result = RunResult(
             run_id=run_id,
             task_id=task.id,
             suite=task.suite,
-            profile=profile.name,
+            profile=active_profile.name,
             started_at=started_at,
             finished_at=finished_at,
             wall_sec=wall_sec,
@@ -874,6 +983,7 @@ def execute_single_run(
             notes=notes,
             ui_requests_handled=ui_requests_handled,
             auto_continues_used=auto_continues_used,
+            provenance=provenance,
         )
 
         (run_dir / "result.json").write_text(

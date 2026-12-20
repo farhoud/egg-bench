@@ -1,9 +1,12 @@
 id: mle_bench/spaceship-titanic
 suite: mle_bench
+competition: spaceship-titanic
 description: MLE-bench Lite — Tabular classification competition (predict Transported passengers)
-# Point `data_dir` to a prepared MLE-bench competition folder containing `public/` and `private/`,
-# or import via `egg-bench import-mle <data_dir> ...`.
-data_dir: ""
+# Auto-prepared on first run into `${MLE_BENCH_DATA_DIR}` (default: `.cache/mle-bench/spaceship-titanic`).
+# Run `egg-bench prepare-mle mle_bench/spaceship-titanic` (or `--from-zip <path>` / `--source synthetic`),
+# or import an existing folder via `egg-bench import-mle <data_dir> ...`.
+data_dir: ${MLE_BENCH_DATA_DIR}/spaceship-titanic
+auto_prepare: true
 public_subdir: public
 private_subdir: private
 ground_truth_file: test_labels.csv
@@ -16,6 +19,11 @@ medals:
   bronze: 0.7950
   silver: 0.8050
   gold: 0.8150
+prepare:
+  source: auto
+  test_size: 0.2
+  random_state: 42
+  stratify: true
 python_version: "3.12"
 dependencies:
   - numpy
@@ -30,5 +38,5 @@ prompt: |
   Produce a valid, leak-free `submission.csv` at the workspace root matching `sample_submission.csv`'s exact IDs, column names, and row count with zero NaNs.
   Rules:
   - Build a clean, leak-free cross-validation harness first with a verified simple baseline.
-  - Evaluate competing model families across multiple folds/seeds (use `egg_verify(action="eval_replicate")` with `min_seeds`/`max_spread` when using egg-mind v0.7.0).
+  - Evaluate competing model families across multiple folds/seeds with reproducible multi-seed validation and spread checks.
   - Keep all training, feature engineering, and inference scripts reproducible.

@@ -35,6 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
         jq \
+        procps \
         python3 \
         python3-dev \
         python3-venv \
@@ -56,9 +57,11 @@ RUN mkdir -p /opt/egg-bench-pi/bin && \
     chmod 755 /opt/egg-bench-pi/bin/pi && \
     ln -sf /opt/egg-bench-pi/bin/pi /usr/local/bin/pi
 
-# Install compiled static Linux egg_mind binary, Pi extension, and role skills
-COPY --from=egg-mind-builder /build/egg_mind /usr/local/bin/egg_mind
-RUN chmod 755 /usr/local/bin/egg_mind
+# Install compiled static Linux egg_mind binary inside /opt/egg-mind/bin (symlinked into /usr/local/bin)
+# so masking /opt/egg-mind with an empty tmpfs in vanilla containers cleanly hides both the binary and extension.
+COPY --from=egg-mind-builder /build/egg_mind /opt/egg-mind/bin/egg_mind
+RUN chmod 755 /opt/egg-mind/bin/egg_mind && \
+    ln -sf /opt/egg-mind/bin/egg_mind /usr/local/bin/egg_mind
 
 COPY egg-mind/extensions/pi /opt/egg-mind/extensions/pi
 COPY egg-mind/skills /opt/egg-mind/skills
@@ -94,8 +97,13 @@ RUN set -eu; \
 # (both `/root/.agents/subzero.yaml` for root/TB runs and world-readable `/etc/egg-bench/subzero-global.yaml`
 # for Linux non-root `--user UID:GID` runs)
 RUN mkdir -p /root/.agents /etc/egg-bench /pi-agent /sessions /workspace /cache/uv && \
-    printf 'hosts:\n  pi:\n    named_extensions:\n      egg-mind: /opt/egg-mind/extensions/pi/index.mjs\n' \
-    > /etc/egg-bench/subzero-global.yaml && \
+    { \
+      printf 'hosts:\n  pi:\n'; \
+      if [ -f /opt/reggiellm-pi/index.ts ]; then \
+        printf '    extensions:\n      - /opt/reggiellm-pi/index.ts\n'; \
+      fi; \
+      printf '    named_extensions:\n      egg-mind: /opt/egg-mind/extensions/pi/index.mjs\n'; \
+    } > /etc/egg-bench/subzero-global.yaml && \
     cp /etc/egg-bench/subzero-global.yaml /root/.agents/subzero.yaml && \
     chmod -R a+rX /opt/egg-bench-pi /opt/egg-mind /opt/subzero /opt/reggiellm-pi /etc/egg-bench && \
     chmod 1777 /cache/uv && \
@@ -105,9 +113,6 @@ COPY entrypoint.sh /opt/egg-bench/entrypoint.sh
 RUN chmod 755 /opt/egg-bench/entrypoint.sh
 
 ENV PI_CODING_AGENT_DIR=/pi-agent \
-    EGG_MIND_DIR=/opt/egg-mind \
-    EGG_MIND_BIN=/usr/local/bin/egg_mind \
-    SUBZERO_EXT=/opt/subzero/dist-pi-package/dist/pi-extension.js \
     REGGIELLM_PI_NO_OUTAGE_PROMPT=1 \
     REGGIELLM_PI_NO_UPDATE_CHECK=1 \
     PI_TELEMETRY=0 \

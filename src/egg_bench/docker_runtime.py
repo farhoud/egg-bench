@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -444,16 +446,31 @@ def build_docker_pi_command(
         if task_deps:
             docker_cmd.extend(["-e", f"EGG_BENCH_DEPS={' '.join(task_deps)}"])
 
-    # Fixed non-secret in-container runtime env
-    fixed_env = {
+    # Fixed non-secret in-container runtime env (strictly hide egg-mind/subzero from vanilla arms)
+    uses_egg = _uses_egg_mind(container_profile)
+    fixed_env: dict[str, str] = {
         "PI_CODING_AGENT_DIR": CONTAINER_PI_AGENT,
-        "EGG_MIND_DIR": CONTAINER_EGG_MIND_DIR,
-        "EGG_MIND_BIN": CONTAINER_EGG_MIND_BIN,
-        "SUBZERO_EXT": CONTAINER_SUBZERO_EXT,
         "REGGIELLM_PI_NO_OUTAGE_PROMPT": "1",
         "REGGIELLM_PI_NO_UPDATE_CHECK": "1",
         "PI_TELEMETRY": "0",
     }
+    if uses_egg:
+        fixed_env["EGG_MIND_DIR"] = CONTAINER_EGG_MIND_DIR
+        fixed_env["EGG_MIND_BIN"] = CONTAINER_EGG_MIND_BIN
+        fixed_env["SUBZERO_EXT"] = CONTAINER_SUBZERO_EXT
+    else:
+        fixed_env["EGG_BENCH_ISOLATE_VANILLA"] = "1"
+        # Mask egg-mind, subzero, and global subzero config so vanilla cannot discover or invoke them via bash
+        docker_cmd.extend(
+            [
+                "--tmpfs",
+                f"{CONTAINER_EGG_MIND_DIR}:ro,size=1m",
+                "--tmpfs",
+                "/opt/subzero:ro,size=1m",
+                "--tmpfs",
+                "/etc/egg-bench:ro,size=1m",
+            ]
+        )
     for k, v in fixed_env.items():
         docker_cmd.extend(["-e", f"{k}={v}"])
 
@@ -524,6 +541,226 @@ def force_remove_container(container_name: str) -> None:
         pass
 
 
+def resolve_egg_mind_git_ref(egg_mind_dir: Path, ref: str | None = None) -> dict[str, Any]:
+    """Resolve an `egg-mind` git ref (or current HEAD) to commit SHA, branch/ref, and dirty flag."""
+    repo = Path(egg_mind_dir).expanduser().resolve()
+    if not (repo / ".git").exists():
+        if ref:
+            raise ValueError(f"--egg-mind-ref={ref!r} requires a git repository at {repo}")
+        return {"ref": None, "sha": None, "short_sha": None, "dirty": False}
+
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    if ref is not None and ref.strip():
+        clean_ref = ref.strip()
+        proc = _git("rev-parse", "--verify", f"{clean_ref}^{{commit}}")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise ValueError(f"Unknown egg-mind git ref {clean_ref!r} in {repo}: {err}")
+        sha = proc.stdout.strip()
+        return {
+            "ref": clean_ref,
+            "sha": sha,
+            "short_sha": sha[:7],
+            "dirty": False,
+        }
+
+    head_sha = _git("rev-parse", "HEAD").stdout.strip() or None
+    head_branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or None
+    status_out = _git("status", "--porcelain").stdout.strip()
+    return {
+        "ref": head_branch,
+        "sha": head_sha,
+        "short_sha": head_sha[:7] if head_sha else None,
+        "dirty": bool(status_out),
+    }
+
+
+def resolve_subzero_git_info(subzero_pkg_dir: Path) -> dict[str, Any]:
+    """Best-effort git ref/SHA/dirty lookup for the subzero checkout owning `subzero_pkg_dir`."""
+    candidates = [subzero_pkg_dir.resolve(), subzero_pkg_dir.resolve().parent]
+    repo: Path | None = None
+    for cand in candidates:
+        if (cand / ".git").exists():
+            repo = cand
+            break
+    if repo is None:
+        return {"ref": None, "sha": None, "short_sha": None, "dirty": False}
+
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    sha_proc = _git("rev-parse", "HEAD")
+    if sha_proc.returncode != 0:
+        return {"ref": None, "sha": None, "short_sha": None, "dirty": False}
+    sha = sha_proc.stdout.strip() or None
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or None
+    dirty = bool(_git("status", "--porcelain").stdout.strip())
+    return {
+        "ref": branch,
+        "sha": sha,
+        "short_sha": sha[:7] if sha else None,
+        "dirty": dirty,
+    }
+
+
+def egg_mind_image_tag(
+    ref: str,
+    sha: str,
+    *,
+    subzero_sha: str | None = None,
+    base_repo: str = "egg-bench-agent",
+) -> str:
+    """Build a deterministic, valid Docker image tag for `egg-mind` ref + SHA (and optional subzero SHA)."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", ref.strip()).strip("-.")
+    if not slug:
+        slug = "ref"
+    slug = slug[:40].rstrip("-.")
+    short = re.sub(r"[^a-fA-F0-9]+", "", sha)[:7] or "unknown"
+    sz_short = re.sub(r"[^a-fA-F0-9]+", "", subzero_sha or "")[:7]
+    if sz_short:
+        return f"{base_repo}:eggmind-{slug}-{short}-sz-{sz_short}"
+    return f"{base_repo}:eggmind-{slug}-{short}"
+
+
+def export_egg_mind_ref(egg_mind_dir: Path, sha: str, dest_dir: Path) -> Path:
+    """Export an exact `egg-mind` commit via `git archive` without mutating the source checkout."""
+    repo = Path(egg_mind_dir).expanduser().resolve()
+    dest = Path(dest_dir).expanduser().resolve()
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "archive", "--format=tar", sha],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git archive failed for {sha} in {repo}: {err}")
+
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        try:
+            tf.extractall(dest, filter="data")
+        except TypeError:
+            tf.extractall(dest)
+    return dest
+
+
+def docker_image_exists(image: str) -> bool:
+    """Return True if a local Docker image tag exists."""
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_egg_mind_ref_image(
+    ref: str,
+    *,
+    root: Path | None = None,
+    dry_run: bool = False,
+    force_rebuild: bool = False,
+    pi_package: str = DEFAULT_PI_NPM_PACKAGE,
+    reggiellm_base: str = DEFAULT_REGGIELLM_BASE,
+    reggiellm_dir: Path | None = None,
+    use_local_reggiellm: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Resolve `egg-mind` ref to a deterministic Docker image tag, building it if absent."""
+    base = (root or repo_root()).resolve()
+    vars_map = default_path_vars(base)
+    egg_mind_dir = Path(vars_map["EGG_MIND_DIR"]).resolve()
+    git_info = resolve_egg_mind_git_ref(egg_mind_dir, ref=ref)
+    sha = str(git_info["sha"])
+    sz_sha: str | None = None
+    try:
+        sz_info = resolve_subzero_git_info(_locate_subzero_package_dir(vars_map))
+        sz_sha = str(sz_info["sha"]) if sz_info.get("sha") else None
+    except Exception:
+        sz_sha = None
+    tag = egg_mind_image_tag(ref, sha, subzero_sha=sz_sha)
+
+    if not dry_run and (force_rebuild or not docker_image_exists(tag)):
+        print(
+            f"Building Docker image {tag} from egg-mind ref {ref} ({git_info['short_sha']})...",
+            file=sys.stderr,
+        )
+        build_docker_image(
+            image=tag,
+            pi_package=pi_package,
+            reggiellm_base=reggiellm_base,
+            reggiellm_dir=reggiellm_dir,
+            use_local_reggiellm=use_local_reggiellm,
+            no_cache=force_rebuild,
+            dry_run=False,
+            root=base,
+            egg_mind_ref=ref,
+        )
+    return tag, git_info
+
+
+def read_subzero_package_version(pkg_dir: Path) -> str | None:
+    """Read `version` from a staged subzero `package.json`, returning None if absent/unreadable."""
+    manifest = pkg_dir / "package.json"
+    if not manifest.is_file():
+        return None
+    try:
+        doc = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    ver = doc.get("version")
+    return str(ver).strip() if isinstance(ver, str) and ver.strip() else None
+
+
+def check_subzero_package_freshness(pkg_dir: Path) -> str | None:
+    """Return a warning message if `pkg_dir` appears stale compared to its parent subzero checkout."""
+    parent_manifest = pkg_dir.parent / "package.json"
+    if not parent_manifest.is_file():
+        return None
+    pkg_ver = read_subzero_package_version(pkg_dir)
+    repo_ver = read_subzero_package_version(pkg_dir.parent)
+    if pkg_ver and repo_ver and pkg_ver != repo_ver:
+        return (
+            f"Stale subzero dist-pi-package detected: {pkg_dir} is v{pkg_ver}, "
+            f"but parent checkout {pkg_dir.parent} is v{repo_ver}. "
+            f"Run `npm --prefix {pkg_dir.parent} run release:pi:build` first."
+        )
+    pkg_bundle = pkg_dir / "dist" / "pi-extension.js"
+    repo_bundle = pkg_dir.parent / "dist" / "pi-extension.js"
+    if pkg_bundle.is_file() and repo_bundle.is_file():
+        try:
+            if repo_bundle.stat().st_mtime > pkg_bundle.stat().st_mtime + 1.0:
+                return (
+                    f"Stale subzero dist-pi-package detected: {repo_bundle} is newer than {pkg_bundle}. "
+                    f"Run `npm --prefix {pkg_dir.parent} run release:pi:build` first."
+                )
+        except OSError:
+            pass
+    return None
+
+
 def _locate_subzero_package_dir(vars_map: dict[str, str]) -> Path:
     ext_path = Path(vars_map["SUBZERO_EXT"]).resolve()
     # ext_path is typically <pkg>/dist/pi-extension.js -> package dir is parent.parent
@@ -547,49 +784,83 @@ def stage_docker_build_context(
     root: Path | None = None,
     reggiellm_dir: Path | None = None,
     use_local_reggiellm: bool = True,
+    egg_mind_ref: str | None = None,
 ) -> Path:
     """Assemble a clean self-contained Docker build context with zero personal configs or secrets."""
     base = (root or repo_root()).resolve()
     vars_map = default_path_vars(base)
 
     egg_mind_dir = Path(vars_map["EGG_MIND_DIR"]).resolve()
-    if not (egg_mind_dir / "Cargo.toml").is_file():
-        raise FileNotFoundError(
-            f"egg-mind repository not found at {egg_mind_dir} (missing Cargo.toml). Set EGG_MIND_DIR."
+    staging = Path(staging_dir).resolve()
+    staging.mkdir(parents=True, exist_ok=True)
+
+    egg_dst = staging / "egg-mind"
+    if egg_mind_ref is not None and egg_mind_ref.strip():
+        git_info = resolve_egg_mind_git_ref(egg_mind_dir, ref=egg_mind_ref)
+        with tempfile.TemporaryDirectory(prefix="egg-mind-export-") as export_tmp:
+            exported = export_egg_mind_ref(egg_mind_dir, str(git_info["sha"]), Path(export_tmp) / "repo")
+            if not (exported / "Cargo.toml").is_file():
+                raise FileNotFoundError(
+                    f"Exported egg-mind ref {egg_mind_ref!r} ({git_info['short_sha']}) missing Cargo.toml"
+                )
+            if not (exported / "extensions" / "pi" / "index.mjs").is_file():
+                raise FileNotFoundError(
+                    f"Exported egg-mind ref {egg_mind_ref!r} ({git_info['short_sha']}) missing extensions/pi/index.mjs"
+                )
+            egg_dst.mkdir(parents=True, exist_ok=True)
+            for fname in ("Cargo.toml", "Cargo.lock"):
+                src_file = exported / fname
+                if src_file.is_file():
+                    shutil.copy2(src_file, egg_dst / fname)
+            for subdir in ("src", "kernel", "extensions/pi", "skills"):
+                src_sub = exported / subdir
+                if src_sub.is_dir():
+                    shutil.copytree(
+                        src_sub,
+                        egg_dst / subdir,
+                        ignore=shutil.ignore_patterns("node_modules", ".git", "__pycache__", "*.pyc"),
+                        dirs_exist_ok=True,
+                    )
+        print(
+            f"Staged egg-mind ref {git_info['ref']} ({git_info['short_sha']}) into Docker build context",
+            file=sys.stderr,
         )
-    if not (egg_mind_dir / "extensions" / "pi" / "index.mjs").is_file():
-        raise FileNotFoundError(
-            f"egg-mind Pi extension not found under {egg_mind_dir / 'extensions' / 'pi'}"
-        )
+    else:
+        if not (egg_mind_dir / "Cargo.toml").is_file():
+            raise FileNotFoundError(
+                f"egg-mind repository not found at {egg_mind_dir} (missing Cargo.toml). Set EGG_MIND_DIR."
+            )
+        if not (egg_mind_dir / "extensions" / "pi" / "index.mjs").is_file():
+            raise FileNotFoundError(
+                f"egg-mind Pi extension not found under {egg_mind_dir / 'extensions' / 'pi'}"
+            )
+        egg_dst.mkdir(parents=True, exist_ok=True)
+        for fname in ("Cargo.toml", "Cargo.lock"):
+            src_file = egg_mind_dir / fname
+            if src_file.is_file():
+                shutil.copy2(src_file, egg_dst / fname)
+        for subdir in ("src", "kernel", "extensions/pi", "skills"):
+            src_sub = egg_mind_dir / subdir
+            if src_sub.is_dir():
+                shutil.copytree(
+                    src_sub,
+                    egg_dst / subdir,
+                    ignore=shutil.ignore_patterns("node_modules", ".git", "__pycache__", "*.pyc"),
+                    dirs_exist_ok=True,
+                )
 
     subzero_pkg_dir = _locate_subzero_package_dir(vars_map)
+    stale_warning = check_subzero_package_freshness(subzero_pkg_dir)
+    if stale_warning:
+        print(f"WARNING: {stale_warning}", file=sys.stderr)
 
     dockerfile_src = base / "docker" / "Dockerfile"
     entrypoint_src = base / "docker" / "entrypoint.sh"
     if not dockerfile_src.is_file() or not entrypoint_src.is_file():
         raise FileNotFoundError(f"Missing docker/Dockerfile or docker/entrypoint.sh under {base}")
 
-    staging = Path(staging_dir).resolve()
-    staging.mkdir(parents=True, exist_ok=True)
     shutil.copy2(dockerfile_src, staging / "Dockerfile")
     shutil.copy2(entrypoint_src, staging / "entrypoint.sh")
-
-    # Copy egg-mind sources, Pi extension, and skills (excluding target/, .git/, caches)
-    egg_dst = staging / "egg-mind"
-    egg_dst.mkdir(parents=True, exist_ok=True)
-    for fname in ("Cargo.toml", "Cargo.lock"):
-        src_file = egg_mind_dir / fname
-        if src_file.is_file():
-            shutil.copy2(src_file, egg_dst / fname)
-    for subdir in ("src", "kernel", "extensions/pi", "skills"):
-        src_sub = egg_mind_dir / subdir
-        if src_sub.is_dir():
-            shutil.copytree(
-                src_sub,
-                egg_dst / subdir,
-                ignore=shutil.ignore_patterns("node_modules", ".git", "__pycache__", "*.pyc"),
-                dirs_exist_ok=True,
-            )
 
     # Copy subzero dist-pi-package
     sz_dst = staging / "subzero" / "dist-pi-package"
@@ -625,7 +896,7 @@ def stage_docker_build_context(
 
 
 def build_docker_image(
-    image: str = DEFAULT_DOCKER_IMAGE,
+    image: str | None = DEFAULT_DOCKER_IMAGE,
     pi_package: str = DEFAULT_PI_NPM_PACKAGE,
     reggiellm_base: str = DEFAULT_REGGIELLM_BASE,
     reggiellm_dir: Path | None = None,
@@ -633,20 +904,41 @@ def build_docker_image(
     no_cache: bool = False,
     dry_run: bool = False,
     root: Path | None = None,
+    egg_mind_ref: str | None = None,
 ) -> list[str]:
     """Stage build context and build the isolated `egg-bench` Docker image."""
+    base = (root or repo_root()).resolve()
+    resolved_image = image
+    if egg_mind_ref is not None and egg_mind_ref.strip():
+        if not resolved_image or resolved_image == DEFAULT_DOCKER_IMAGE:
+            vars_map = default_path_vars(base)
+            git_info = resolve_egg_mind_git_ref(Path(vars_map["EGG_MIND_DIR"]), ref=egg_mind_ref)
+            sz_sha: str | None = None
+            try:
+                sz_info = resolve_subzero_git_info(_locate_subzero_package_dir(vars_map))
+                sz_sha = str(sz_info["sha"]) if sz_info.get("sha") else None
+            except Exception:
+                sz_sha = None
+            resolved_image = egg_mind_image_tag(egg_mind_ref, str(git_info["sha"]), subzero_sha=sz_sha)
+    if not resolved_image:
+        resolved_image = DEFAULT_DOCKER_IMAGE
+
     with tempfile.TemporaryDirectory(prefix="egg-bench-docker-ctx-") as tmp:
         ctx_dir = stage_docker_build_context(
             staging_dir=Path(tmp),
-            root=root,
+            root=base,
             reggiellm_dir=reggiellm_dir,
             use_local_reggiellm=use_local_reggiellm,
+            egg_mind_ref=egg_mind_ref,
         )
+        sz_ver = read_subzero_package_version(ctx_dir / "subzero" / "dist-pi-package")
+        if sz_ver:
+            print(f"Staged subzero-pi v{sz_ver} into Docker build context", file=sys.stderr)
         cmd: list[str] = [
             "docker",
             "build",
             "-t",
-            image,
+            resolved_image,
             *resolve_docker_extra_hosts(),
             "--build-arg",
             f"PI_NPM_PACKAGE={pi_package}",

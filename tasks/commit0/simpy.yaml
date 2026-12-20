@@ -16,7 +16,8 @@ mypy_target: src/simpy
 exclude_stub_files: []
 timeout_sec: 0
 prompt: |
-  Implement the `simpy` library (`src/simpy/`) from scratch according to its module docstrings, type annotations, and `spec.pdf.bz2` (if present) so the official `tests/` suite passes under `.venv/bin/pytest` (or `${SUBZERO_PROJECT_ROOT:-.}/.venv/bin/pytest` inside worktrees).
+  Implement the `simpy` library (`src/simpy/`) from scratch according to its module docstrings, type annotations, and `spec.pdf.bz2` (if present) so the official `tests/` suite passes under `.venv/bin/pytest`.
   Rules:
-  - Do NOT modify any file under `tests/`.
+  - Do NOT modify any file under `tests/` or `pytest.ini`.
+  - Ensure `.venv/bin/mypy src/simpy` exits `0` (preserving all runtime APIs).
   - Preserve all public APIs, event/process generator semantics, and resource scheduling invariants.

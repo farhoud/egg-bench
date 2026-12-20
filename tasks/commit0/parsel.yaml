@@ -21,7 +21,8 @@ mypy_target: parsel
 exclude_stub_files: []
 timeout_sec: 0
 prompt: |
-  Implement the `parsel/` library from scratch according to its module docstrings and type annotations so the official `tests/` suite passes under `.venv/bin/pytest` (or `${SUBZERO_PROJECT_ROOT:-.}/.venv/bin/pytest` inside worktrees).
+  Implement the `parsel/` library from scratch according to its module docstrings and type annotations so the official `tests/` suite passes under `.venv/bin/pytest`.
   Rules:
-  - Do NOT modify any file under `tests/`.
+  - Do NOT modify any file under `tests/` or `pytest.ini`.
+  - Ensure `.venv/bin/mypy parsel` exits `0` (preserving all runtime APIs).
   - Preserve full XPath, CSS, JMESPath, and regex extraction semantics.

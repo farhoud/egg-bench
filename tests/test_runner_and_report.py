@@ -25,7 +25,14 @@ from egg_bench.models import (
     TelemetrySummary,
     TokenUsage,
 )
-from egg_bench.reporting import load_run_result, render_ab_markdown, write_comparison_report
+from egg_bench.reporting import (
+    compute_run_delta,
+    find_latest_matching_run,
+    load_run_result,
+    render_ab_markdown,
+    render_regression_markdown,
+    write_comparison_report,
+)
 from egg_bench.runner import (
     AUTONOMOUS_DIRECTIVE_TEXT,
     apply_parallelism_overrides,
@@ -123,7 +130,7 @@ def test_apply_parallelism_overrides_and_validation() -> None:
     # Original profile untouched
     assert base.model == orig_model
     assert base.model_parallel == orig_mp
-    assert base.worker_parallel == 1
+    assert base.worker_parallel is None
 
     # Updated profile reflects overrides
     assert updated.model == "qoherent/new-model"
@@ -161,20 +168,31 @@ def test_write_subzero_config_caps_worker_parallel_and_merges_model_parallel(tmp
     vanilla = load_profile("vanilla", root=repo_root())
     assert write_subzero_config(tmp_path / "ws_vanilla", vanilla) is None
 
-    # Profile with worker_parallel=1 strictly caps ALL listed models and profile.model
+    # Default eggmind profile preserves per-model concurrency (big=1, flash-next=2)
     eggmind = load_profile("eggmind", root=repo_root())
+    ws_default = tmp_path / "ws_default"
+    written_default = write_subzero_config(ws_default, eggmind)
+    assert written_default == ws_default / ".agents" / "subzero.yaml"
+    assert written_default.is_file()
+    doc_default = yaml.safe_load(written_default.read_text(encoding="utf-8"))
+    assert doc_default["models"]["parallel"] == {
+        "qoherent/big-long-context": 1,
+        "qoherent/qwen3.8-flash-next": 2,
+    }
+    assert set(doc_default["models"]["tiers"].keys()) == {"small", "medium", "large"}
+    # Original subzero_yaml was not mutated with `models.parallel`
+    assert "parallel" not in (eggmind.subzero_yaml or {}).get("models", {})
+
+    # Explicit worker_parallel=1 override strictly caps ALL listed models and profile.model
+    eggmind_capped = apply_parallelism_overrides(eggmind, worker_parallel=1)
     ws1 = tmp_path / "ws_capped"
-    written = write_subzero_config(ws1, eggmind)
+    written = write_subzero_config(ws1, eggmind_capped)
     assert written == ws1 / ".agents" / "subzero.yaml"
-    assert written.is_file()
     doc = yaml.safe_load(written.read_text(encoding="utf-8"))
     assert doc["models"]["parallel"] == {
         "qoherent/big-long-context": 1,
-        "qoherent/qwen3.8-27b": 1,
         "qoherent/qwen3.8-flash-next": 1,
     }
-    # Original subzero_yaml was not mutated
-    assert "models" not in (eggmind.subzero_yaml or {})
 
     # Profile without worker_parallel preserves per-model parallel overrides cleanly
     custom = AgentProfile(
@@ -811,4 +829,99 @@ def test_cli_import_tb_and_import_mle_delegation(tmp_path: Path) -> None:
     assert mle_doc["id"] == "mle_bench/toy-comp"
     assert mle_doc["metric"] == "accuracy"
     assert mle_doc["medals"] == {"bronze": 0.75, "silver": 0.85, "gold": 0.95}
+
+
+def test_regression_comparison_latest_lookup_and_cli_compare(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _make_run(
+        run_id: str,
+        started_at: str,
+        *,
+        passed: bool = True,
+        score: float = 1.0,
+        wall_sec: float = 1000.0,
+        tokens: int = 20_000_000,
+        mypy_errors: int = 0,
+        egg_status: str = "**Done** (`(Done)`)",
+        egg_hazards: str = "0b000000",
+        ref: str = "main",
+    ) -> RunResult:
+        rdir = tmp_path / "runs" / run_id
+        rdir.mkdir(parents=True, exist_ok=True)
+        res = RunResult(
+            run_id=run_id,
+            task_id="commit0/tinydb",
+            suite="commit0",
+            profile="eggmind-spec",
+            started_at=started_at,
+            finished_at=started_at,
+            wall_sec=wall_sec,
+            exit_code=0,
+            timed_out=False,
+            workspace_dir=str(rdir / "workspace"),
+            run_dir=str(rdir),
+            grade=GradeResult(
+                task_id="commit0/tinydb",
+                suite="commit0",
+                passed=passed,
+                primary_score=score,
+                primary_metric_name="pytest_pass_rate",
+                integrity_ok=True,
+                metrics={"mypy_errors": mypy_errors},
+                summary="ok",
+            ),
+            telemetry=TelemetrySummary(
+                main=SessionStats(assistant_turns=50),
+                workers=SessionStats(assistant_turns=150),
+                worker_count=8,
+                grand_total_usage=TokenUsage(total_tokens=tokens),
+                egg_root_status=egg_status,
+                egg_hazards=egg_hazards,
+            ),
+            provenance={"egg_mind_ref": ref, "egg_mind_short_sha": "abc1234", "subzero_version": "0.2.0-preview.3"},
+        )
+        (rdir / "result.json").write_text(json.dumps(res.to_dict(), indent=2), encoding="utf-8")
+        return res
+
+    base = _make_run("20261219T090000Z_commit0_tinydb_eggmind-spec", "2026-12-19T09:00:00Z", wall_sec=8000.0, tokens=28_000_000, ref="main")
+    faster = _make_run("20261219T120000Z_commit0_tinydb_eggmind-spec", "2026-12-19T12:00:00Z", wall_sec=3200.0, tokens=11_000_000, ref="feat/lean")
+    broken = _make_run("20261219T130000Z_commit0_tinydb_eggmind-spec", "2026-12-19T13:00:00Z", passed=False, score=0.85, mypy_errors=3, egg_status="Pending", ref="feat/broken")
+
+    # Latest matching lookup finds the newest non-dry-run result
+    latest = find_latest_matching_run(tmp_path / "runs", task_id="commit0/tinydb", profile="eggmind-spec")
+    assert latest == Path(broken.run_dir)
+    latest_excl = find_latest_matching_run(
+        tmp_path / "runs",
+        task_id="commit0/tinydb",
+        profile="eggmind-spec",
+        exclude_run_id=broken.run_id,
+    )
+    assert latest_excl == Path(faster.run_dir)
+
+    # Improved run: no regression, exit 0 with --fail-on-regression
+    delta_ok = compute_run_delta(base, faster)
+    assert delta_ok["regressed"] is False
+    assert delta_ok["verdict"] == "PASS (improved)"
+    assert delta_ok["wall_sec"]["pct"] == "-60.0%"
+    md_ok = render_regression_markdown(base, faster)
+    assert "PASS (improved)" in md_ok
+    assert "feat/lean@abc1234" in md_ok
+
+    rc_ok = cli_main(["compare", base.run_dir, faster.run_dir, "--fail-on-regression"])
+    assert rc_ok == 0
+    assert "PASS (improved)" in capsys.readouterr().out
+
+    # Regressed run: detects pass/score/mypy/egg-mind regressions and returns exit code 2
+    delta_bad = compute_run_delta(base, broken)
+    assert delta_bad["regressed"] is True
+    assert delta_bad["verdict"] == "REGRESSION"
+    assert any("pass status" in r for r in delta_bad["regressions"])
+    assert any("mypy_errors" in r for r in delta_bad["regressions"])
+    assert any("egg-mind root status" in r for r in delta_bad["regressions"])
+
+    rc_bad = cli_main(["compare", base.run_dir, broken.run_dir, "--fail-on-regression"])
+    assert rc_bad == 2
+    assert "REGRESSION" in capsys.readouterr().out
 
