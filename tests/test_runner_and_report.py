@@ -168,7 +168,7 @@ def test_write_subzero_config_caps_worker_parallel_and_merges_model_parallel(tmp
     vanilla = load_profile("vanilla", root=repo_root())
     assert write_subzero_config(tmp_path / "ws_vanilla", vanilla) is None
 
-    # Default eggmind profile preserves per-model concurrency (big=1, flash-next=2)
+    # Default eggmind profile preserves per-model concurrency (big=1, flash-next=3)
     eggmind = load_profile("eggmind", root=repo_root())
     ws_default = tmp_path / "ws_default"
     written_default = write_subzero_config(ws_default, eggmind)
@@ -177,7 +177,7 @@ def test_write_subzero_config_caps_worker_parallel_and_merges_model_parallel(tmp
     doc_default = yaml.safe_load(written_default.read_text(encoding="utf-8"))
     assert doc_default["models"]["parallel"] == {
         "qoherent/big-moe": 1,
-        "qoherent/qwen3.8-flash-next": 2,
+        "qoherent/qwen3.8-flash-next": 3,
     }
     assert set(doc_default["models"]["tiers"].keys()) == {"small", "medium", "large"}
     # Original subzero_yaml was not mutated with `models.parallel`
