@@ -60,6 +60,30 @@ class TaskSpec:
 
 
 @dataclass
+class SuiteEntry:
+    task: str
+    profiles: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BenchmarkSuiteSpec:
+    name: str
+    description: str
+    entries: list[SuiteEntry] = field(default_factory=list)
+    compare_to: str | None = None  # None | "latest" | explicit dir
+    max_parallel: int = 1
+    model_parallel: dict[str, int] = field(default_factory=dict)
+    worker_parallel: int | None = None
+    source_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class PreparedWorkspace:
     task_id: str
     suite: str

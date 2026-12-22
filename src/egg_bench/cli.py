@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 from egg_bench.adapters import get_adapter
 from egg_bench.adapters.mle_bench import MleBenchAdapter, VALID_PREPARE_SOURCES
@@ -19,8 +19,10 @@ from egg_bench.config import (
     VALID_SUITES,
     format_duration_limit,
     list_profiles,
+    list_suites,
     list_tasks,
     load_profile,
+    load_suite,
     load_task,
     parse_duration_sec,
     repo_root,
@@ -30,8 +32,9 @@ from egg_bench.docker_runtime import (
     DEFAULT_PI_NPM_PACKAGE,
     DEFAULT_REGGIELLM_BASE,
     build_docker_image,
+    ensure_egg_mind_ref_image,
 )
-from egg_bench.models import PreparedWorkspace
+from egg_bench.models import PreparedWorkspace, RunResult
 from egg_bench.reporting import (
     compute_run_delta,
     find_latest_matching_run,
@@ -40,6 +43,7 @@ from egg_bench.reporting import (
     render_regression_markdown,
     write_comparison_report,
     write_regression_report,
+    write_suite_regression_report,
 )
 from egg_bench.runner import apply_parallelism_overrides, execute_batch, execute_single_run
 from egg_bench.telemetry import collect_telemetry
@@ -196,6 +200,15 @@ def _cmd_list(args: argparse.Namespace) -> int:
     else:
         for t in tasks:
             print(f"  - {t.id:<40} timeout={format_duration_limit(t.timeout_sec):<10} — {t.description}")
+
+    suites = list_suites(root=root)
+    if suites and not args.suite:
+        print()
+        print("Suites:")
+        for s in suites:
+            job_count = sum(len(e.profiles) for e in s.entries)
+            cmp_str = f"compare_to={s.compare_to}" if s.compare_to else "compare_to=none"
+            print(f"  - {s.name:<16} jobs={job_count:<3} ({cmp_str}) — {s.description}")
     return 0
 
 
@@ -362,6 +375,176 @@ def _cmd_ab(args: argparse.Namespace) -> int:
     else:
         print(md_path.read_text(encoding="utf-8"))
         print(f"Saved A/B comparison: {md_path} and {json_path}")
+    return 0
+
+
+def _cmd_suite(args: argparse.Namespace) -> int:
+    root = repo_root()
+    suite_spec = load_suite(args.suite_name, root=root)
+
+    effective_max_parallel = (
+        args.max_parallel if args.max_parallel is not None else suite_spec.max_parallel
+    )
+    if effective_max_parallel < 1:
+        raise ValueError(f"--max-parallel must be >= 1, got {effective_max_parallel}")
+
+    cli_mp_overrides = parse_model_parallel_args(args.model_parallel)
+    merged_mp_overrides = dict(suite_spec.model_parallel or {})
+    merged_mp_overrides.update(cli_mp_overrides)
+    effective_wp = (
+        args.worker_parallel if args.worker_parallel is not None else suite_spec.worker_parallel
+    )
+    docker_env_overrides = parse_env_args(args.docker_env)
+    parsed_timeout = (
+        parse_duration_sec(args.timeout, field_name="--timeout")
+        if args.timeout is not None
+        else None
+    )
+    parsed_idle_timeout = (
+        parse_duration_sec(args.idle_timeout, field_name="--idle-timeout")
+        if args.idle_timeout is not None
+        else None
+    )
+
+    only_tasks = set(args.tasks or [])
+    skip_tasks = set(args.skip_tasks or [])
+    ref_list = [r.strip() for r in (args.egg_mind_refs or []) if r and r.strip()]
+
+    runs_root = (args.runs_dir or (root / "runs")).expanduser().resolve()
+    raw_compare_to = args.compare_to if args.compare_to is not None else suite_spec.compare_to
+    compare_mode = (raw_compare_to or "").strip().lower()
+    if compare_mode in {"", "none", "off", "false"}:
+        compare_mode = ""
+
+    jobs: list[tuple[Any, Any, Path | None]] = []
+    seen_docker_refs: set[str] = set()
+    for entry in suite_spec.entries:
+        if only_tasks and entry.task not in only_tasks:
+            continue
+        if entry.task in skip_tasks:
+            continue
+        task = load_task(entry.task, root=root)
+        if parsed_timeout is not None or args.no_auto_prepare:
+            task = copy.deepcopy(task)
+            if parsed_timeout is not None:
+                task.timeout_sec = parsed_timeout
+            if args.no_auto_prepare:
+                task.raw["auto_prepare"] = False
+
+        for pname in entry.profiles:
+            base_p = load_profile(pname, root=root)
+            target_refs: list[str | None] = ref_list if ref_list else [args.egg_mind_ref]
+            for ref_item in target_refs:
+                p = apply_parallelism_overrides(
+                    base_p,
+                    worker_parallel=effective_wp,
+                    model_parallel_overrides=merged_mp_overrides or None,
+                    model=args.model,
+                    thinking=args.thinking,
+                    timeout_sec=parsed_timeout,
+                    idle_timeout_sec=parsed_idle_timeout,
+                    user_input_policy=args.user_input_policy,
+                    max_auto_continues=args.max_auto_continues,
+                    runtime=args.runtime,
+                    docker_image=args.docker_image,
+                    docker_network=args.docker_network,
+                    env_file=args.env_file,
+                    docker_env=docker_env_overrides or None,
+                    egg_mind_ref=ref_item,
+                )
+                if ref_list and ref_item:
+                    p.name = f"{base_p.name}@{ref_item}"
+
+                if (
+                    ref_item
+                    and ref_item not in seen_docker_refs
+                    and (p.runtime or "host").strip().lower() == "docker"
+                    and p.docker_image in {"", DEFAULT_DOCKER_IMAGE}
+                ):
+                    ensure_egg_mind_ref_image(ref_item, root=root, dry_run=args.dry_run)
+                    seen_docker_refs.add(ref_item)
+
+                baseline_path: Path | None = None
+                if compare_mode == "latest":
+                    baseline_path = find_latest_matching_run(
+                        runs_root,
+                        task_id=task.id,
+                        profile=base_p.name,
+                    )
+                jobs.append((task, p, baseline_path))
+
+    if not jobs:
+        raise ValueError(f"Suite '{suite_spec.name}' matched 0 jobs after task filters")
+
+    print(
+        f"Running suite '{suite_spec.name}' ({len(jobs)} job(s), max_parallel={effective_max_parallel}, "
+        f"compare_to={compare_mode or 'none'})...",
+        file=sys.stderr,
+    )
+
+    completed_items: list[tuple[RunResult, RunResult | None]] = []
+    errors: list[dict[str, str]] = []
+
+    if effective_max_parallel == 1:
+        for idx, (task, profile, baseline_path) in enumerate(jobs, start=1):
+            print(
+                f"[{idx}/{len(jobs)}] Starting {task.id} ({profile.name})...",
+                file=sys.stderr,
+            )
+            try:
+                res = execute_single_run(task, profile, runs_root, dry_run=args.dry_run)
+                base_res = (
+                    load_run_result(baseline_path)
+                    if (baseline_path is not None and not args.dry_run)
+                    else None
+                )
+                if base_res is not None:
+                    write_regression_report(base_res, res, Path(res.run_dir))
+                completed_items.append((res, base_res))
+            except Exception as exc:
+                if args.stop_on_error:
+                    raise
+                print(
+                    f"[{idx}/{len(jobs)}] ERROR in {task.id} ({profile.name}): {exc}",
+                    file=sys.stderr,
+                )
+                errors.append({"task": task.id, "profile": profile.name, "error": str(exc)})
+    else:
+        batch_results = execute_batch(
+            [(t, p) for t, p, _ in jobs],
+            runs_root=runs_root,
+            max_parallel=effective_max_parallel,
+            dry_run=args.dry_run,
+        )
+        for res, (_, _, baseline_path) in zip(batch_results, jobs):
+            base_res = (
+                load_run_result(baseline_path)
+                if (baseline_path is not None and not args.dry_run)
+                else None
+            )
+            if base_res is not None:
+                write_regression_report(base_res, res, Path(res.run_dir))
+            completed_items.append((res, base_res))
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = runs_root / f"suite_{suite_spec.name}_{ts}"
+    all_results = [cand for cand, _ in completed_items]
+    comp_md, comp_json = write_comparison_report(all_results, out_dir)
+    suite_md, suite_json, any_regressed = write_suite_regression_report(
+        suite_spec.name,
+        completed_items,
+        out_dir,
+        errors=errors,
+    )
+    print(suite_md.read_text(encoding="utf-8"))
+    print(f"Saved suite reports: {suite_md}, {suite_json}, {comp_md}, {comp_json}")
+
+    if args.fail_on_regression and any_regressed:
+        return 2
+    if errors:
+        return 1
+    if not args.dry_run and any(not r.grade.passed for r in all_results):
+        return 1
     return 0
 
 
@@ -797,6 +980,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_profile_override_args(p_ab)
     p_ab.set_defaults(func=_cmd_ab)
+
+    # suite
+    p_suite = sub.add_parser(
+        "suite",
+        help="Run a full multi-benchmark suite YAML (e.g. regression, full-ab) in one command with unified regression reporting",
+    )
+    p_suite.add_argument(
+        "suite_name",
+        help="Suite name under suites/ (e.g. regression, full-ab) or explicit suite YAML path",
+    )
+    p_suite.add_argument(
+        "--tasks",
+        nargs="+",
+        default=None,
+        help="Optional subset of task IDs from the suite to run",
+    )
+    p_suite.add_argument(
+        "--skip-tasks",
+        nargs="+",
+        default=None,
+        help="Optional task IDs in the suite to skip",
+    )
+    p_suite.add_argument(
+        "--egg-mind-refs",
+        nargs="+",
+        default=None,
+        help="Compare multiple `egg-mind` git refs across every task in the suite",
+    )
+    p_suite.add_argument(
+        "--compare-to",
+        default=None,
+        help="Override suite baseline comparison ('latest' or 'none')",
+    )
+    p_suite.add_argument(
+        "--max-parallel",
+        type=int,
+        default=None,
+        help="Override suite max concurrent outer runs (default from suite YAML, typically 1)",
+    )
+    p_suite.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        help="Abort the remaining suite tasks immediately if a task raises an unhandled error (default: continue and report all)",
+    )
+    p_suite.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 2 at the end of the suite if any task regressed or errored",
+    )
+    _add_profile_override_args(p_suite)
+    p_suite.set_defaults(func=_cmd_suite)
 
     # grade
     p_grade = sub.add_parser("grade", help="Grade an existing workspace and summarize telemetry")

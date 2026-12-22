@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from egg_bench.models import AgentProfile, TaskSpec
+from egg_bench.models import AgentProfile, BenchmarkSuiteSpec, SuiteEntry, TaskSpec
 
 VALID_SUITES = {"commit0", "terminal_bench", "mle_bench"}
 VALID_LAUNCH_MODES = {"print", "rpc"}
@@ -487,3 +487,83 @@ def list_tasks(root: Path | None = None, suite: str | None = None) -> list[TaskS
         if suite is None or spec.suite == suite:
             out.append(spec)
     return out
+
+
+def load_suite(name_or_path: str, root: Path | None = None) -> BenchmarkSuiteSpec:
+    """Load a BenchmarkSuiteSpec by short name (`regression`) or explicit YAML path."""
+    base = root or repo_root()
+    candidate = Path(name_or_path).expanduser()
+    if not candidate.exists():
+        candidate = base / "suites" / f"{name_or_path}.yaml"
+    if not candidate.exists():
+        candidate = base / "suites" / name_or_path
+    if not candidate.exists():
+        raise FileNotFoundError(f"Benchmark suite not found: {name_or_path}")
+
+    doc = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
+    if not isinstance(doc, dict):
+        raise ValueError(f"Suite YAML must be a mapping: {candidate}")
+
+    name = str(doc.get("name") or candidate.stem).strip()
+    raw_entries = doc.get("entries") or []
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise ValueError(f"Suite YAML must define a non-empty 'entries' list: {candidate}")
+
+    entries: list[SuiteEntry] = []
+    for idx, item in enumerate(raw_entries):
+        if not isinstance(item, dict):
+            raise ValueError(f"Suite entry #{idx} in {candidate} must be a mapping")
+        task_id = str(item.get("task") or "").strip()
+        if not task_id:
+            raise ValueError(f"Suite entry #{idx} in {candidate} is missing 'task'")
+        raw_profs = item.get("profiles")
+        if raw_profs is None and item.get("profile"):
+            raw_profs = [item["profile"]]
+        if not isinstance(raw_profs, list) or not raw_profs:
+            raise ValueError(f"Suite entry #{idx} ({task_id}) in {candidate} must define 'profiles' or 'profile'")
+        profs = [str(p).strip() for p in raw_profs if str(p).strip()]
+        if not profs:
+            raise ValueError(f"Suite entry #{idx} ({task_id}) in {candidate} has empty profiles")
+        entries.append(SuiteEntry(task=task_id, profiles=profs))
+
+    max_parallel = int(doc.get("max_parallel", 1))
+    if max_parallel < 1:
+        raise ValueError(f"max_parallel must be >= 1 in {candidate}")
+
+    worker_parallel = doc.get("worker_parallel")
+    if worker_parallel is not None:
+        worker_parallel = int(worker_parallel)
+        if worker_parallel < 1:
+            raise ValueError(f"worker_parallel must be >= 1 in {candidate}")
+
+    raw_mp = doc.get("model_parallel") or {}
+    if not isinstance(raw_mp, dict):
+        raise ValueError(f"model_parallel must be a mapping in {candidate}")
+    model_parallel: dict[str, int] = {}
+    for k, v in raw_mp.items():
+        iv = int(v)
+        if iv < 1:
+            raise ValueError(f"model_parallel[{k!r}] must be >= 1 in {candidate}")
+        model_parallel[str(k)] = iv
+
+    raw_cmp = doc.get("compare_to")
+    compare_to = str(raw_cmp).strip() if raw_cmp is not None and str(raw_cmp).strip() else None
+
+    return BenchmarkSuiteSpec(
+        name=name,
+        description=str(doc.get("description", "")).strip(),
+        entries=entries,
+        compare_to=compare_to,
+        max_parallel=max_parallel,
+        model_parallel=model_parallel,
+        worker_parallel=worker_parallel,
+        source_path=str(candidate.resolve()),
+    )
+
+
+def list_suites(root: Path | None = None) -> list[BenchmarkSuiteSpec]:
+    base = root or repo_root()
+    suites_dir = base / "suites"
+    if not suites_dir.exists():
+        return []
+    return [load_suite(str(p), root=base) for p in sorted(suites_dir.glob("*.yaml"))]

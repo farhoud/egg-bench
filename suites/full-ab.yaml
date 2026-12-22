@@ -1,0 +1,12 @@
+name: full-ab
+description: Full Vanilla vs EggMind A/B suite across Commit0, MLE-bench, and Terminal-Bench
+max_parallel: 1
+entries:
+  - task: commit0/tinydb
+    profiles: [vanilla, eggmind-spec]
+  - task: mle_bench/spaceship-titanic
+    profiles: [vanilla, eggmind]
+  - task: terminal_bench/make-mips-interpreter
+    profiles: [vanilla, eggmind-spec]
+  - task: commit0/minitorch
+    profiles: [vanilla, eggmind-spec]

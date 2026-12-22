@@ -14,8 +14,10 @@ from egg_bench.config import (
     expand_template,
     format_duration_limit,
     list_profiles,
+    list_suites,
     list_tasks,
     load_profile,
+    load_suite,
     load_task,
     parse_duration_sec,
     repo_root,
@@ -134,6 +136,18 @@ def test_all_shipped_tasks_load_and_validate() -> None:
         filtered = list_tasks(root=root, suite=suite)
         assert filtered
         assert all(t.suite == suite for t in filtered)
+
+    suites = list_suites(root=root)
+    suite_names = {s.name for s in suites}
+    assert {"regression", "full-ab"}.issubset(suite_names)
+    for suite_spec in suites:
+        assert suite_spec.entries
+        reloaded = load_suite(suite_spec.name, root=root)
+        assert reloaded.name == suite_spec.name
+        for entry in reloaded.entries:
+            assert load_task(entry.task, root=root).id == entry.task
+            for pname in entry.profiles:
+                assert load_profile(pname, root=root).name == pname
 
 
 def test_invalid_profile_and_task_configs_raise(tmp_path: Path) -> None:
@@ -285,6 +299,7 @@ def test_no_hardcoded_personal_paths_in_repo() -> None:
         root / ".env.example",
         *(root / "docker").rglob("*"),
         *(root / "profiles").rglob("*.yaml"),
+        *(root / "suites").rglob("*.yaml"),
         *(root / "tasks").rglob("*.yaml"),
         *(root / "src").rglob("*.py"),
     ]

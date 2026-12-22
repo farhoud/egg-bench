@@ -535,3 +535,137 @@ def write_regression_report(
     }
     json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return md_path, json_path, delta
+
+
+def render_suite_regression_markdown(
+    suite_name: str,
+    items: list[tuple[RunResult, RunResult | None]],
+    errors: list[dict[str, str]] | None = None,
+) -> str:
+    """Render a unified multi-task Suite Scorecard + Baseline Regression Delta table."""
+    results = [cand for cand, _ in items]
+    lines: list[str] = [
+        f"# egg-bench Suite Report: `{suite_name}`",
+        "",
+        render_ab_markdown(results).rstrip(),
+    ]
+
+    deltas: list[tuple[RunResult, RunResult | None, dict[str, Any] | None]] = []
+    any_regressed = False
+    passed_count = sum(1 for r in results if r.grade.passed)
+    error_count = len(errors or [])
+
+    for cand, base in items:
+        if base is not None:
+            d = compute_run_delta(base, cand)
+            if d["regressed"]:
+                any_regressed = True
+            deltas.append((cand, base, d))
+        else:
+            deltas.append((cand, None, None))
+
+    if any_regressed or error_count > 0:
+        overall = "REGRESSION / ERRORS"
+    elif passed_count == len(results) and results:
+        overall = "ALL PASS"
+    else:
+        overall = f"{passed_count}/{len(results)} PASSED"
+
+    lines.extend(
+        [
+            "",
+            f"## Suite Summary: **{overall}** ({passed_count}/{len(results)} passed, {error_count} runner error(s))",
+            "",
+            "| Task | Profile | Baseline → Candidate | Score Δ | Wall Time Δ | Tokens Δ | Workers Δ | `egg-mind` | Verdict |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+        ]
+    )
+
+    for cand, base, delta in deltas:
+        cand_pass = "PASS" if cand.grade.passed else ("FAIL (timeout)" if cand.timed_out else "FAIL")
+        egg_st = _escape_md_cell(_format_egg_status(cand.telemetry))
+        if base is None or delta is None:
+            lines.append(
+                f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(cand.profile)} | "
+                f"_(no baseline)_ → {cand_pass} | - | {_format_duration(cand.wall_sec)} | "
+                f"{cand.telemetry.grand_total_usage.total_tokens:,} | {cand.telemetry.worker_count} | "
+                f"{egg_st} | {cand_pass} |"
+            )
+            continue
+
+        base_pass = "PASS" if base.grade.passed else "FAIL"
+        w = delta["wall_sec"]
+        t = delta["grand_total_tokens"]
+        wk = delta["worker_count"]
+        sc = delta["primary_score"]
+        verdict = delta["verdict"]
+        lines.append(
+            f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(cand.profile)} | "
+            f"{base_pass} → {cand_pass} | {sc['delta']:+.4f} | "
+            f"{_format_duration(w['candidate'])} ({w['pct']}) | "
+            f"{t['candidate']:,} ({t['pct']}) | {wk['delta']:+d} | "
+            f"{egg_st} | **{verdict}** |"
+        )
+
+    all_regressions: list[str] = []
+    for cand, _, delta in deltas:
+        if delta and delta["regressions"]:
+            for reg in delta["regressions"]:
+                all_regressions.append(f"- **{cand.task_id} ({cand.profile})**: {reg}")
+    if all_regressions:
+        lines.extend(["", "### Regressions Detected", *all_regressions])
+
+    if errors:
+        lines.extend(
+            [
+                "",
+                "### Runner Errors",
+                *(f"- **{e['task']} ({e['profile']})**: {e['error']}" for e in errors),
+            ]
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_suite_regression_report(
+    suite_name: str,
+    items: list[tuple[RunResult, RunResult | None]],
+    out_dir: Path,
+    errors: list[dict[str, str]] | None = None,
+) -> tuple[Path, Path, bool]:
+    """Write `suite_regression.md` and `suite_regression.json` into `out_dir`; returns `(md, json, any_regressed)`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_path = out_dir / "suite_regression.md"
+    json_path = out_dir / "suite_regression.json"
+
+    md_text = render_suite_regression_markdown(suite_name, items, errors=errors)
+    md_path.write_text(md_text, encoding="utf-8")
+
+    entries_json: list[dict[str, Any]] = []
+    any_regressed = bool(errors)
+    for cand, base in items:
+        delta = compute_run_delta(base, cand) if base is not None else None
+        if delta and delta["regressed"]:
+            any_regressed = True
+        entries_json.append(
+            {
+                "task_id": cand.task_id,
+                "profile": cand.profile,
+                "candidate_run_id": cand.run_id,
+                "baseline_run_id": base.run_id if base is not None else None,
+                "passed": cand.grade.passed,
+                "delta": delta,
+            }
+        )
+
+    payload = {
+        "suite": suite_name,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "count": len(items),
+        "any_regressed": any_regressed,
+        "entries": entries_json,
+        "errors": list(errors or []),
+    }
+    json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return md_path, json_path, any_regressed

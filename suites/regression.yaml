@@ -1,0 +1,13 @@
+name: regression
+description: Full egg-mind regression suite across Commit0, MLE-bench, and Terminal-Bench (auto-compares each task to latest baseline)
+compare_to: latest
+max_parallel: 1
+entries:
+  - task: commit0/tinydb
+    profiles: [eggmind-spec]
+  - task: mle_bench/spaceship-titanic
+    profiles: [eggmind]
+  - task: terminal_bench/make-mips-interpreter
+    profiles: [eggmind-spec]
+  - task: commit0/minitorch
+    profiles: [eggmind-spec]

@@ -52,11 +52,17 @@ uv run egg-bench import-mle /path/to/mle-bench/data/spaceship-titanic --metric a
 # Regenerate a side-by-side Markdown/JSON scorecard for any completed runs
 uv run egg-bench report runs/<run_id_a> runs/<run_id_b>
 
-# Validate an egg-mind feature branch without touching your working tree and compare against the last run
-uv run egg-bench run --task commit0/tinydb --profile eggmind-spec --egg-mind-ref feat/lean-build-to-spec --compare-to latest --fail-on-regression
+# Validate an egg-mind feature branch across ALL 4 benchmarks in one command (auto-compares each to latest baseline!)
+uv run egg-bench suite regression --egg-mind-ref feat/lean-post-pass-and-timing --model-parallel qoherent/qwen3.8-flash-next=3
+
+# Or run the full Vanilla vs EggMind A/B suite across all 4 benchmarks
+uv run egg-bench suite full-ab
+
+# Validate a single benchmark off an egg-mind feature branch
+uv run egg-bench run --task commit0/tinydb --profile eggmind-spec --egg-mind-ref feat/lean-post-pass-and-timing --compare-to latest
 
 # Or compare two egg-mind branches head-to-head on the same profile
-uv run egg-bench ab --task commit0/tinydb --profiles eggmind-spec --egg-mind-refs main feat/lean-build-to-spec
+uv run egg-bench ab --task commit0/tinydb --profiles eggmind-spec --egg-mind-refs main feat/lean-post-pass-and-timing
 
 # Compare any two completed runs with explicit regression detection & percentage deltas
 uv run egg-bench compare runs/<baseline_run> runs/<candidate_run> --fail-on-regression
@@ -97,6 +103,7 @@ All shipped profiles and tasks use relative paths and POSIX `${VAR:-default}` te
 ```text
 egg-bench/
 ├── profiles/                   # Agent arm configs (vanilla, eggmind, eggmind-spec, eggmind-spec-matched)
+├── suites/                     # Multi-benchmark suite specs (regression, full-ab)
 ├── tasks/
 │   ├── commit0/                # minitorch, simpy, tinydb, parsel
 │   ├── terminal_bench/         # Terminal-Bench 2.0 / Harbor task specs

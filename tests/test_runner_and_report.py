@@ -31,7 +31,9 @@ from egg_bench.reporting import (
     load_run_result,
     render_ab_markdown,
     render_regression_markdown,
+    render_suite_regression_markdown,
     write_comparison_report,
+    write_suite_regression_report,
 )
 from egg_bench.runner import (
     AUTONOMOUS_DIRECTIVE_TEXT,
@@ -942,4 +944,17 @@ def test_regression_comparison_latest_lookup_and_cli_compare(
     rc_bad = cli_main(["compare", base.run_dir, broken.run_dir, "--fail-on-regression"])
     assert rc_bad == 2
     assert "REGRESSION" in capsys.readouterr().out
+
+    # Unified suite regression report renders multi-task summary + catches regressions cleanly
+    md_suite = render_suite_regression_markdown("regression", [(faster, base)])
+    assert "ALL PASS" in md_suite
+    assert "PASS (improved)" in md_suite
+    s_md, s_json, any_reg = write_suite_regression_report(
+        "regression",
+        [(faster, base), (broken, base)],
+        tmp_path / "suite_out",
+    )
+    assert s_md.is_file() and s_json.is_file()
+    assert any_reg is True
+    assert "REGRESSION / ERRORS" in s_md.read_text(encoding="utf-8")
 
