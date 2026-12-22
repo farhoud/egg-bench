@@ -549,11 +549,25 @@ def load_suite(name_or_path: str, root: Path | None = None) -> BenchmarkSuiteSpe
     raw_cmp = doc.get("compare_to")
     compare_to = str(raw_cmp).strip() if raw_cmp is not None and str(raw_cmp).strip() else None
 
+    raw_ref_prof = doc.get("reference_profile")
+    reference_profile = (
+        str(raw_ref_prof).strip() if raw_ref_prof is not None and str(raw_ref_prof).strip() else None
+    )
+
+    raw_reuse = doc.get("reuse_profiles") or []
+    if isinstance(raw_reuse, str):
+        raw_reuse = [raw_reuse]
+    if not isinstance(raw_reuse, list):
+        raise ValueError(f"reuse_profiles must be a list of profile names in {candidate}")
+    reuse_profiles = [str(p).strip() for p in raw_reuse if str(p).strip()]
+
     return BenchmarkSuiteSpec(
         name=name,
         description=str(doc.get("description", "")).strip(),
         entries=entries,
         compare_to=compare_to,
+        reference_profile=reference_profile,
+        reuse_profiles=reuse_profiles,
         max_parallel=max_parallel,
         model_parallel=model_parallel,
         worker_parallel=worker_parallel,

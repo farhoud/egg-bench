@@ -36,11 +36,19 @@ from egg_bench.docker_runtime import (
 )
 from egg_bench.models import PreparedWorkspace, RunResult
 from egg_bench.reporting import (
+    baselines_file_path,
     compute_run_delta,
+    extract_run_model,
+    find_cached_run,
     find_latest_matching_run,
+    find_reference_run,
+    load_pinned_baselines,
     load_run_result,
+    pin_baseline_run,
     render_ab_markdown,
     render_regression_markdown,
+    resolve_pinned_run,
+    unpin_baseline_run,
     write_comparison_report,
     write_regression_report,
     write_suite_regression_report,
@@ -207,8 +215,12 @@ def _cmd_list(args: argparse.Namespace) -> int:
         print("Suites:")
         for s in suites:
             job_count = sum(len(e.profiles) for e in s.entries)
-            cmp_str = f"compare_to={s.compare_to}" if s.compare_to else "compare_to=none"
-            print(f"  - {s.name:<16} jobs={job_count:<3} ({cmp_str}) — {s.description}")
+            meta_bits = [f"compare_to={s.compare_to or 'none'}"]
+            if s.reference_profile:
+                meta_bits.append(f"ref={s.reference_profile}")
+            if s.reuse_profiles:
+                meta_bits.append(f"reuse={','.join(s.reuse_profiles)}")
+            print(f"  - {s.name:<16} jobs={job_count:<3} ({', '.join(meta_bits)}) — {s.description}")
     return 0
 
 
@@ -333,7 +345,11 @@ def _cmd_ab(args: argparse.Namespace) -> int:
     profiles = []
     for pname in args.profiles:
         base_p = load_profile(pname, root=root)
-        target_refs: list[str | None] = ref_list if ref_list else [args.egg_mind_ref]
+        # Profiles with no_extensions (e.g. vanilla) do not load egg-mind, so do not duplicate per --egg-mind-ref
+        if base_p.no_extensions:
+            target_refs: list[str | None] = [None]
+        else:
+            target_refs = ref_list if ref_list else [args.egg_mind_ref]
         for ref_item in target_refs:
             p = apply_parallelism_overrides(
                 base_p,
@@ -358,12 +374,50 @@ def _cmd_ab(args: argparse.Namespace) -> int:
 
     jobs = [(task, profile) for task in tasks for profile in profiles]
     runs_root = (args.runs_dir or (root / "runs")).expanduser().resolve()
-    results = execute_batch(
-        jobs,
+    baselines_path = Path(args.baselines).expanduser().resolve() if args.baselines else None
+    reuse_profiles: set[str] = set(args.reuse_profile or [])
+    if args.reuse_vanilla:
+        reuse_profiles.add("vanilla")
+
+    cached_by_idx: dict[int, RunResult] = {}
+    to_run_indices: list[int] = []
+    to_run_jobs: list[tuple[Any, Any]] = []
+    for idx, (task, profile) in enumerate(jobs):
+        base_name = profile.name.split("@", 1)[0]
+        if base_name in reuse_profiles and not args.dry_run:
+            cached_path, src = find_cached_run(
+                runs_root,
+                task_id=task.id,
+                profile=base_name,
+                model=profile.model,
+                thinking=profile.thinking,
+                require_passed=True,
+                baselines_path=baselines_path,
+            )
+            if cached_path is not None:
+                cached_res = load_run_result(cached_path)
+                cached_by_idx[idx] = cached_res
+                print(
+                    f"[cache hit] Reusing {src} {task.id} ({base_name}): {cached_res.run_id} "
+                    f"(model={extract_run_model(cached_res) or profile.model})",
+                    file=sys.stderr,
+                )
+                continue
+        to_run_indices.append(idx)
+        to_run_jobs.append((task, profile))
+
+    fresh_results = execute_batch(
+        to_run_jobs,
         runs_root=runs_root,
         max_parallel=args.max_parallel,
         dry_run=args.dry_run,
     )
+    results_ordered: list[RunResult | None] = [None] * len(jobs)
+    for idx, res in cached_by_idx.items():
+        results_ordered[idx] = res
+    for idx, res in zip(to_run_indices, fresh_results):
+        results_ordered[idx] = res
+    results = [r for r in results_ordered if r is not None]
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = runs_root / f"ab_{ts}"
@@ -411,12 +465,28 @@ def _cmd_suite(args: argparse.Namespace) -> int:
     ref_list = [r.strip() for r in (args.egg_mind_refs or []) if r and r.strip()]
 
     runs_root = (args.runs_dir or (root / "runs")).expanduser().resolve()
+    baselines_path = Path(args.baselines).expanduser().resolve() if args.baselines else None
     raw_compare_to = args.compare_to if args.compare_to is not None else suite_spec.compare_to
     compare_mode = (raw_compare_to or "").strip().lower()
     if compare_mode in {"", "none", "off", "false"}:
         compare_mode = ""
 
-    jobs: list[tuple[Any, Any, Path | None]] = []
+    raw_ref_profile = (
+        args.reference_profile
+        if args.reference_profile is not None
+        else suite_spec.reference_profile
+    )
+    effective_ref_profile = (raw_ref_profile or "").strip()
+    if effective_ref_profile.lower() in {"", "none", "off", "false"}:
+        effective_ref_profile = ""
+
+    if args.no_cache:
+        effective_reuse_profiles: set[str] = set()
+    else:
+        effective_reuse_profiles = set(suite_spec.reuse_profiles or []) | set(args.reuse_profile or [])
+
+    # Each planned job: (task, profile, base_profile_name, baseline_path, cached_path, cached_source)
+    jobs: list[tuple[Any, Any, str, Path | None, Path | None, str]] = []
     seen_docker_refs: set[str] = set()
     for entry in suite_spec.entries:
         if only_tasks and entry.task not in only_tasks:
@@ -433,7 +503,10 @@ def _cmd_suite(args: argparse.Namespace) -> int:
 
         for pname in entry.profiles:
             base_p = load_profile(pname, root=root)
-            target_refs: list[str | None] = ref_list if ref_list else [args.egg_mind_ref]
+            if base_p.no_extensions:
+                target_refs: list[str | None] = [None]
+            else:
+                target_refs = ref_list if ref_list else [args.egg_mind_ref]
             for ref_item in target_refs:
                 p = apply_parallelism_overrides(
                     base_p,
@@ -455,8 +528,22 @@ def _cmd_suite(args: argparse.Namespace) -> int:
                 if ref_list and ref_item:
                     p.name = f"{base_p.name}@{ref_item}"
 
+                cached_path: Path | None = None
+                cached_source = ""
+                if base_p.name in effective_reuse_profiles:
+                    cached_path, cached_source = find_cached_run(
+                        runs_root,
+                        task_id=task.id,
+                        profile=base_p.name,
+                        model=p.model,
+                        thinking=p.thinking,
+                        require_passed=True,
+                        baselines_path=baselines_path,
+                    )
+
                 if (
-                    ref_item
+                    cached_path is None
+                    and ref_item
                     and ref_item not in seen_docker_refs
                     and (p.runtime or "host").strip().lower() == "docker"
                     and p.docker_image in {"", DEFAULT_DOCKER_IMAGE}
@@ -471,22 +558,43 @@ def _cmd_suite(args: argparse.Namespace) -> int:
                         task_id=task.id,
                         profile=base_p.name,
                     )
-                jobs.append((task, p, baseline_path))
+                elif compare_mode == "pinned":
+                    baseline_path = resolve_pinned_run(
+                        runs_root,
+                        task_id=task.id,
+                        profile=base_p.name,
+                        baselines_path=baselines_path,
+                    )
+                jobs.append((task, p, base_p.name, baseline_path, cached_path, cached_source))
 
     if not jobs:
         raise ValueError(f"Suite '{suite_spec.name}' matched 0 jobs after task filters")
 
+    cached_count = sum(1 for item in jobs if item[4] is not None)
     print(
-        f"Running suite '{suite_spec.name}' ({len(jobs)} job(s), max_parallel={effective_max_parallel}, "
-        f"compare_to={compare_mode or 'none'})...",
+        f"Running suite '{suite_spec.name}' ({len(jobs)} job(s), {cached_count} cache hit(s), "
+        f"max_parallel={effective_max_parallel}, compare_to={compare_mode or 'none'}, "
+        f"reference_profile={effective_ref_profile or 'none'})...",
         file=sys.stderr,
     )
 
     completed_items: list[tuple[RunResult, RunResult | None]] = []
+    cached_run_ids: set[str] = set()
     errors: list[dict[str, str]] = []
 
     if effective_max_parallel == 1:
-        for idx, (task, profile, baseline_path) in enumerate(jobs, start=1):
+        for idx, (task, profile, base_name, baseline_path, cached_path, cached_source) in enumerate(jobs, start=1):
+            if cached_path is not None:
+                cached_res = load_run_result(cached_path)
+                cached_run_ids.add(cached_res.run_id)
+                print(
+                    f"[{idx}/{len(jobs)}] Reusing {cached_source} {task.id} ({base_name}): "
+                    f"{cached_res.run_id} (model={extract_run_model(cached_res) or profile.model})",
+                    file=sys.stderr,
+                )
+                completed_items.append((cached_res, None))
+                continue
+
             print(
                 f"[{idx}/{len(jobs)}] Starting {task.id} ({profile.name})...",
                 file=sys.stderr,
@@ -510,13 +618,31 @@ def _cmd_suite(args: argparse.Namespace) -> int:
                 )
                 errors.append({"task": task.id, "profile": profile.name, "error": str(exc)})
     else:
+        ordered_items: list[tuple[RunResult, RunResult | None] | None] = [None] * len(jobs)
+        to_run_indices: list[int] = []
+        to_run_jobs: list[tuple[Any, Any]] = []
+        for idx, (task, profile, base_name, _baseline_path, cached_path, cached_source) in enumerate(jobs):
+            if cached_path is not None:
+                cached_res = load_run_result(cached_path)
+                cached_run_ids.add(cached_res.run_id)
+                print(
+                    f"[{idx + 1}/{len(jobs)}] Reusing {cached_source} {task.id} ({base_name}): "
+                    f"{cached_res.run_id} (model={extract_run_model(cached_res) or profile.model})",
+                    file=sys.stderr,
+                )
+                ordered_items[idx] = (cached_res, None)
+            else:
+                to_run_indices.append(idx)
+                to_run_jobs.append((task, profile))
+
         batch_results = execute_batch(
-            [(t, p) for t, p, _ in jobs],
+            to_run_jobs,
             runs_root=runs_root,
             max_parallel=effective_max_parallel,
             dry_run=args.dry_run,
         )
-        for res, (_, _, baseline_path) in zip(batch_results, jobs):
+        for idx, res in zip(to_run_indices, batch_results):
+            baseline_path = jobs[idx][3]
             base_res = (
                 load_run_result(baseline_path)
                 if (baseline_path is not None and not args.dry_run)
@@ -524,7 +650,32 @@ def _cmd_suite(args: argparse.Namespace) -> int:
             )
             if base_res is not None:
                 write_regression_report(base_res, res, Path(res.run_dir))
-            completed_items.append((res, base_res))
+            ordered_items[idx] = (res, base_res)
+        completed_items = [item for item in ordered_items if item is not None]
+
+    # Resolve read-only reference runs (e.g. cached/pinned vanilla) for side-by-side comparison
+    references: dict[str, tuple[RunResult, str]] | None = None
+    if effective_ref_profile:
+        references = {}
+        ref_base_name = effective_ref_profile.split("@", 1)[0]
+        # Prefer any reference-profile run already included in this suite (reused or freshly run)
+        for cand, _ in completed_items:
+            if cand.profile.split("@", 1)[0] == ref_base_name:
+                src = "cached" if cand.run_id in cached_run_ids else "this suite"
+                references[cand.task_id] = (cand, src)
+        # Fill in remaining tasks from pinned/cached runs on disk (zero extra runs!)
+        for cand, _ in completed_items:
+            if cand.task_id in references:
+                continue
+            ref_path, ref_src = find_reference_run(
+                runs_root,
+                task_id=cand.task_id,
+                profile=ref_base_name,
+                preferred_model=extract_run_model(cand),
+                baselines_path=baselines_path,
+            )
+            if ref_path is not None:
+                references[cand.task_id] = (load_run_result(ref_path), ref_src)
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = runs_root / f"suite_{suite_spec.name}_{ts}"
@@ -535,6 +686,9 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         completed_items,
         out_dir,
         errors=errors,
+        reference_profile=effective_ref_profile or None,
+        references=references,
+        cached_run_ids=cached_run_ids,
     )
     print(suite_md.read_text(encoding="utf-8"))
     print(f"Saved suite reports: {suite_md}, {suite_json}, {comp_md}, {comp_json}")
@@ -632,6 +786,60 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         print(md)
     if args.fail_on_regression and delta["regressed"]:
         return 2
+    return 0
+
+
+def _cmd_pin(args: argparse.Namespace) -> int:
+    root = repo_root()
+    runs_root = (args.runs_dir or (root / "runs")).expanduser().resolve()
+    explicit = Path(args.baselines).expanduser().resolve() if args.baselines else None
+
+    if args.unpin:
+        task_id, profile = args.unpin
+        removed = unpin_baseline_run(runs_root, task_id, profile, explicit=explicit)
+        if removed:
+            print(f"Unpinned {task_id} ({profile}) from {baselines_file_path(runs_root, explicit)}")
+            return 0
+        print(f"No pinned baseline found for {task_id} ({profile})", file=sys.stderr)
+        return 1
+
+    if args.run_dir:
+        written, run = pin_baseline_run(runs_root, Path(args.run_dir), explicit=explicit)
+        model_str = extract_run_model(run) or "unknown"
+        status = "PASS" if run.grade.passed else "FAIL"
+        print(
+            f"Pinned {run.task_id} ({run.profile.split('@', 1)[0]}) -> {run.run_id} "
+            f"[{status}, score={run.grade.primary_score:.4f}, model={model_str}] in {written}"
+        )
+        return 0
+
+    # Default / --list: display pinned baselines
+    path = baselines_file_path(runs_root, explicit)
+    pinned = load_pinned_baselines(runs_root, explicit)
+    if not pinned:
+        print(f"No pinned baselines found ({path}).")
+        print("Pin a run with: egg-bench pin runs/<run_id>")
+        return 0
+
+    print(f"Pinned baselines ({path}):")
+    for task_id, prof_map in sorted(pinned.items()):
+        for profile, ref in sorted(prof_map.items()):
+            resolved = resolve_pinned_run(
+                runs_root,
+                task_id=task_id,
+                profile=profile,
+                baselines_path=explicit,
+            )
+            if resolved is None:
+                print(f"  - {task_id:<38} {profile:<14} -> {ref} (MISSING)")
+                continue
+            run = load_run_result(resolved)
+            status = "PASS" if run.grade.passed else "FAIL"
+            model_str = extract_run_model(run) or "unknown"
+            print(
+                f"  - {task_id:<38} {profile:<14} -> {run.run_id} "
+                f"({status}, score={run.grade.primary_score:.4f}, model={model_str})"
+            )
     return 0
 
 
@@ -973,6 +1181,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compare multiple `egg-mind` git branches/commits on the selected profile(s), e.g. --profiles eggmind-spec --egg-mind-refs main feat/lean",
     )
     p_ab.add_argument(
+        "--reuse-vanilla",
+        action="store_true",
+        help="Reuse the latest pinned/cached passing `vanilla` run when model and thinking match instead of re-running vanilla",
+    )
+    p_ab.add_argument(
+        "--reuse-profile",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="PROFILE",
+        help="Profile name(s) allowed to reuse cached passing runs when model and thinking match",
+    )
+    p_ab.add_argument(
+        "--baselines",
+        default=None,
+        help="Optional path to pinned baselines YAML (default: <runs-dir>/baselines.yaml)",
+    )
+    p_ab.add_argument(
         "--max-parallel",
         type=int,
         default=1,
@@ -1011,7 +1237,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite.add_argument(
         "--compare-to",
         default=None,
-        help="Override suite baseline comparison ('latest' or 'none')",
+        help="Override suite baseline comparison ('latest', 'pinned', or 'none')",
+    )
+    p_suite.add_argument(
+        "--reference-profile",
+        default=None,
+        help="Override suite read-only reference profile for side-by-side comparison (e.g. 'vanilla' or 'none')",
+    )
+    p_suite.add_argument(
+        "--reuse-profile",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="PROFILE",
+        help="Additional profile name(s) allowed to reuse cached passing runs when model and thinking match",
+    )
+    p_suite.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Force fresh execution of all suite jobs, ignoring reuse_profiles / cached runs",
+    )
+    p_suite.add_argument(
+        "--baselines",
+        default=None,
+        help="Optional path to pinned baselines YAML (default: <runs-dir>/baselines.yaml)",
     )
     p_suite.add_argument(
         "--max-parallel",
@@ -1031,6 +1280,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_profile_override_args(p_suite)
     p_suite.set_defaults(func=_cmd_suite)
+
+    # pin
+    p_pin = sub.add_parser(
+        "pin",
+        help="Pin a completed benchmark run as the canonical baseline/reference in <runs-dir>/baselines.yaml",
+    )
+    p_pin.add_argument(
+        "run_dir",
+        nargs="?",
+        default=None,
+        help="Run directory or result.json path to pin (omit or pass --list to view pinned runs)",
+    )
+    p_pin.add_argument("--list", action="store_true", help="List currently pinned baseline runs")
+    p_pin.add_argument(
+        "--unpin",
+        nargs=2,
+        metavar=("TASK", "PROFILE"),
+        default=None,
+        help="Remove a pinned baseline for TASK and PROFILE",
+    )
+    p_pin.add_argument("--runs-dir", type=Path, default=None, help="Runs root directory (default: <repo>/runs)")
+    p_pin.add_argument(
+        "--baselines",
+        default=None,
+        help="Optional explicit baselines YAML path (default: <runs-dir>/baselines.yaml)",
+    )
+    p_pin.set_defaults(func=_cmd_pin)
 
     # grade
     p_grade = sub.add_parser("grade", help="Grade an existing workspace and summarize telemetry")

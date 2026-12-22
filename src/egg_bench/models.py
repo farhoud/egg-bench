@@ -74,6 +74,8 @@ class BenchmarkSuiteSpec:
     description: str
     entries: list[SuiteEntry] = field(default_factory=list)
     compare_to: str | None = None  # None | "latest" | explicit dir
+    reference_profile: str | None = None  # e.g. "vanilla" for side-by-side reference delta without re-running
+    reuse_profiles: list[str] = field(default_factory=list)  # profiles that reuse cached passing runs when unchanged
     max_parallel: int = 1
     model_parallel: dict[str, int] = field(default_factory=dict)
     worker_parallel: int | None = None

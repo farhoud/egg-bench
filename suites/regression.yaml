@@ -1,6 +1,7 @@
 name: regression
-description: Full egg-mind regression suite across Commit0, MLE-bench, and Terminal-Bench (auto-compares each task to latest baseline)
+description: Full egg-mind regression suite across Commit0, MLE-bench, and Terminal-Bench (auto-compares each task to latest baseline + cached vanilla reference)
 compare_to: latest
+reference_profile: vanilla
 max_parallel: 1
 entries:
   - task: commit0/tinydb

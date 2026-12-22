@@ -52,11 +52,19 @@ uv run egg-bench import-mle /path/to/mle-bench/data/spaceship-titanic --metric a
 # Regenerate a side-by-side Markdown/JSON scorecard for any completed runs
 uv run egg-bench report runs/<run_id_a> runs/<run_id_b>
 
-# Validate an egg-mind feature branch across ALL 4 benchmarks in one command (auto-compares each to latest baseline!)
+# Validate an egg-mind feature branch across ALL 4 benchmarks in one command
+# (auto-compares each task to latest egg-mind baseline + pinned/cached vanilla reference with zero vanilla re-runs!)
 uv run egg-bench suite regression --egg-mind-ref feat/lean-post-pass-and-timing --model-parallel qoherent/qwen3.8-flash-next=3
 
-# Or run the full Vanilla vs EggMind A/B suite across all 4 benchmarks
+# Full Vanilla vs EggMind A/B suite (automatically reuses cached passing vanilla runs when model/thinking are unchanged; pass --no-cache to force fresh vanilla runs)
 uv run egg-bench suite full-ab
+
+# Pin a known-good run (e.g. a clean passing vanilla run) as the canonical reference in runs/baselines.yaml
+uv run egg-bench pin runs/<vanilla_run_id>
+uv run egg-bench pin --list
+
+# Single-task A/B reusing cached passing vanilla (only runs egg-mind!)
+uv run egg-bench ab --task terminal_bench/make-mips-interpreter --profiles vanilla eggmind-spec --reuse-vanilla --egg-mind-ref feat/lean-post-pass-and-timing
 
 # Validate a single benchmark off an egg-mind feature branch
 uv run egg-bench run --task commit0/tinydb --profile eggmind-spec --egg-mind-ref feat/lean-post-pass-and-timing --compare-to latest

@@ -140,6 +140,13 @@ def test_all_shipped_tasks_load_and_validate() -> None:
     suites = list_suites(root=root)
     suite_names = {s.name for s in suites}
     assert {"regression", "full-ab"}.issubset(suite_names)
+    reg = load_suite("regression", root=root)
+    assert reg.compare_to == "latest"
+    assert reg.reference_profile == "vanilla"
+    assert reg.reuse_profiles == []
+    full_ab = load_suite("full-ab", root=root)
+    assert full_ab.reference_profile == "vanilla"
+    assert "vanilla" in full_ab.reuse_profiles
     for suite_spec in suites:
         assert suite_spec.entries
         reloaded = load_suite(suite_spec.name, root=root)

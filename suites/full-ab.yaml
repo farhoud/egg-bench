@@ -1,5 +1,7 @@
 name: full-ab
-description: Full Vanilla vs EggMind A/B suite across Commit0, MLE-bench, and Terminal-Bench
+description: Full Vanilla vs EggMind A/B suite across Commit0, MLE-bench, and Terminal-Bench (reuses cached passing vanilla runs when model/thinking unchanged)
+reference_profile: vanilla
+reuse_profiles: [vanilla]
 max_parallel: 1
 entries:
   - task: commit0/tinydb

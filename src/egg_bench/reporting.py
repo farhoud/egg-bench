@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from egg_bench.models import (
     GradeResult,
     RunResult,
@@ -278,24 +280,184 @@ def _is_zero_hazards(hazards: str | None) -> bool:
     return bool(cleaned) and set(cleaned) == {"0"}
 
 
+def extract_run_model(run: RunResult) -> str | None:
+    """Return the model ID recorded in `provenance.model` or `--model` inside `command`."""
+    prov_model = (run.provenance or {}).get("model")
+    if isinstance(prov_model, str) and prov_model.strip():
+        return prov_model.strip()
+    cmd = run.command or []
+    for idx, arg in enumerate(cmd):
+        if arg == "--model" and idx + 1 < len(cmd):
+            val = str(cmd[idx + 1]).strip()
+            if val:
+                return val
+        if arg.startswith("--model="):
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                return val
+    return None
+
+
+def extract_run_thinking(run: RunResult) -> str | None:
+    """Return the thinking level recorded in `provenance.thinking` or `--thinking` inside `command`."""
+    prov_thinking = (run.provenance or {}).get("thinking")
+    if isinstance(prov_thinking, str) and prov_thinking.strip():
+        return prov_thinking.strip()
+    cmd = run.command or []
+    for idx, arg in enumerate(cmd):
+        if arg == "--thinking" and idx + 1 < len(cmd):
+            val = str(cmd[idx + 1]).strip()
+            if val:
+                return val
+        if arg.startswith("--thinking="):
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                return val
+    return None
+
+
+def baselines_file_path(runs_root: Path, explicit: Path | None = None) -> Path:
+    """Resolve the pinned baselines YAML file (default: `<runs_root>/baselines.yaml`)."""
+    if explicit is not None:
+        return Path(explicit).expanduser().resolve()
+    return Path(runs_root).expanduser().resolve() / "baselines.yaml"
+
+
+def load_pinned_baselines(
+    runs_root: Path,
+    explicit: Path | None = None,
+) -> dict[str, dict[str, str]]:
+    """Load pinned baseline mapping `{task_id: {profile: run_id_or_path}}` if present."""
+    path = baselines_file_path(runs_root, explicit)
+    if not path.is_file():
+        return {}
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(doc, dict):
+        return {}
+    raw_pins = doc.get("pinned") if isinstance(doc.get("pinned"), dict) else doc
+    if not isinstance(raw_pins, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for task_id, prof_map in raw_pins.items():
+        if not isinstance(prof_map, dict):
+            continue
+        cleaned = {
+            str(prof).strip(): str(target).strip()
+            for prof, target in prof_map.items()
+            if str(prof).strip() and str(target).strip()
+        }
+        if cleaned:
+            out[str(task_id).strip()] = cleaned
+    return out
+
+
+def save_pinned_baselines(
+    runs_root: Path,
+    pinned: dict[str, dict[str, str]],
+    explicit: Path | None = None,
+) -> Path:
+    """Persist pinned baselines YAML cleanly under `<runs_root>/baselines.yaml`."""
+    path = baselines_file_path(runs_root, explicit)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = {task_id: dict(sorted(profs.items())) for task_id, profs in sorted(pinned.items()) if profs}
+    payload = {"pinned": ordered}
+    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def pin_baseline_run(
+    runs_root: Path,
+    run_dir_or_json: Path,
+    *,
+    explicit: Path | None = None,
+) -> tuple[Path, RunResult]:
+    """Pin a completed run under `(run.task_id, base_profile)` in `baselines.yaml`."""
+    run = load_run_result(run_dir_or_json)
+    root = Path(runs_root).expanduser().resolve()
+    target_dir = Path(run_dir_or_json).expanduser().resolve()
+    if target_dir.is_file():
+        target_dir = target_dir.parent
+    try:
+        stored_ref = target_dir.relative_to(root).as_posix()
+    except ValueError:
+        stored_ref = str(target_dir)
+
+    base_profile = run.profile.split("@", 1)[0]
+    pinned = load_pinned_baselines(root, explicit)
+    pinned.setdefault(run.task_id, {})[base_profile] = stored_ref
+    written = save_pinned_baselines(root, pinned, explicit)
+    return written, run
+
+
+def unpin_baseline_run(
+    runs_root: Path,
+    task_id: str,
+    profile: str,
+    *,
+    explicit: Path | None = None,
+) -> bool:
+    """Remove a pinned baseline entry; returns True if an entry was removed."""
+    root = Path(runs_root).expanduser().resolve()
+    pinned = load_pinned_baselines(root, explicit)
+    base_profile = profile.split("@", 1)[0]
+    task_pins = pinned.get(task_id)
+    if not task_pins or base_profile not in task_pins:
+        return False
+    del task_pins[base_profile]
+    if not task_pins:
+        del pinned[task_id]
+    save_pinned_baselines(root, pinned, explicit)
+    return True
+
+
+def resolve_pinned_run(
+    runs_root: Path,
+    *,
+    task_id: str,
+    profile: str,
+    baselines_path: Path | None = None,
+) -> Path | None:
+    """Resolve a pinned run directory for `(task_id, profile)` if configured and present on disk."""
+    root = Path(runs_root).expanduser().resolve()
+    pinned = load_pinned_baselines(root, baselines_path)
+    base_profile = profile.split("@", 1)[0]
+    task_pins = pinned.get(task_id) or {}
+    raw_ref = task_pins.get(profile) or task_pins.get(base_profile)
+    if not raw_ref:
+        return None
+    cand = Path(raw_ref).expanduser()
+    if not cand.is_absolute():
+        cand = (root / cand).resolve()
+    if cand.is_file() and cand.name == "result.json":
+        return cand.parent
+    if cand.is_dir() and (cand / "result.json").is_file():
+        return cand
+    return None
+
+
 def find_latest_matching_run(
     runs_root: Path,
     *,
     task_id: str,
     profile: str,
     exclude_run_id: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+    require_passed: bool = False,
 ) -> Path | None:
-    """Find the newest completed (non-dry-run) run matching `task_id` and `profile`."""
+    """Find the newest completed (non-dry-run) run matching `task_id`, `profile`, and optional filters."""
     root = Path(runs_root).expanduser().resolve()
     if not root.is_dir():
         return None
 
     # Allow matching base profile name even if candidate profile was suffixed like `eggmind-spec@feat`
     base_profile = profile.split("@", 1)[0]
+    norm_model = model.strip() if isinstance(model, str) and model.strip() else None
+    norm_thinking = thinking.strip().lower() if isinstance(thinking, str) and thinking.strip() else None
     candidates: list[tuple[str, Path]] = []
 
     for child in root.iterdir():
-        if not child.is_dir() or child.name.startswith("ab_"):
+        if not child.is_dir() or child.name.startswith(("ab_", "suite_")):
             continue
         res_file = child / "result.json"
         if not res_file.is_file():
@@ -312,12 +474,124 @@ def find_latest_matching_run(
             continue
         if run.profile != profile and run.profile != base_profile:
             continue
+        if require_passed and not (run.grade.passed and run.grade.integrity_ok):
+            continue
+        if norm_model is not None and extract_run_model(run) != norm_model:
+            continue
+        if norm_thinking is not None:
+            run_think = extract_run_thinking(run)
+            if (run_think or "").lower() != norm_thinking:
+                continue
         candidates.append((run.started_at or child.name, child))
 
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
     return candidates[0][1]
+
+
+def find_cached_run(
+    runs_root: Path,
+    *,
+    task_id: str,
+    profile: str,
+    model: str | None = None,
+    thinking: str | None = None,
+    require_passed: bool = True,
+    baselines_path: Path | None = None,
+) -> tuple[Path | None, str]:
+    """Find a reusable cached run (pinned first, then newest passing match with identical model & thinking).
+
+    Returns `(run_dir, source)` where `source` is `"pinned"`, `"cached"`, or `""`.
+    """
+    norm_model = model.strip() if isinstance(model, str) and model.strip() else None
+    norm_thinking = thinking.strip().lower() if isinstance(thinking, str) and thinking.strip() else None
+
+    pinned_dir = resolve_pinned_run(
+        runs_root,
+        task_id=task_id,
+        profile=profile,
+        baselines_path=baselines_path,
+    )
+    if pinned_dir is not None:
+        try:
+            pinned_run = load_run_result(pinned_dir)
+            model_ok = norm_model is None or extract_run_model(pinned_run) == norm_model
+            thinking_ok = (
+                norm_thinking is None
+                or (extract_run_thinking(pinned_run) or "").lower() == norm_thinking
+            )
+            passed_ok = (not require_passed) or (
+                pinned_run.grade.passed and pinned_run.grade.integrity_ok
+            )
+            if model_ok and thinking_ok and passed_ok:
+                return pinned_dir, "pinned"
+        except Exception:
+            pass
+
+    matched = find_latest_matching_run(
+        runs_root,
+        task_id=task_id,
+        profile=profile,
+        model=norm_model,
+        thinking=norm_thinking,
+        require_passed=require_passed,
+    )
+    if matched is not None:
+        return matched, "cached"
+    return None, ""
+
+
+def find_reference_run(
+    runs_root: Path,
+    *,
+    task_id: str,
+    profile: str,
+    preferred_model: str | None = None,
+    baselines_path: Path | None = None,
+) -> tuple[Path | None, str]:
+    """Find the best reference run for read-only comparison (pinned -> passing same-model -> passing any -> latest).
+
+    Returns `(run_dir, source)` where `source` is `"pinned"`, `"cached"`, or `""`.
+    """
+    pinned_dir = resolve_pinned_run(
+        runs_root,
+        task_id=task_id,
+        profile=profile,
+        baselines_path=baselines_path,
+    )
+    if pinned_dir is not None:
+        return pinned_dir, "pinned"
+
+    if preferred_model:
+        same_model_pass = find_latest_matching_run(
+            runs_root,
+            task_id=task_id,
+            profile=profile,
+            model=preferred_model,
+            require_passed=True,
+        )
+        if same_model_pass is not None:
+            return same_model_pass, "cached"
+
+    any_pass = find_latest_matching_run(
+        runs_root,
+        task_id=task_id,
+        profile=profile,
+        require_passed=True,
+    )
+    if any_pass is not None:
+        return any_pass, "cached"
+
+    latest_any = find_latest_matching_run(
+        runs_root,
+        task_id=task_id,
+        profile=profile,
+        require_passed=False,
+    )
+    if latest_any is not None:
+        return latest_any, "cached"
+    return None, ""
 
 
 def compute_run_delta(baseline: RunResult, candidate: RunResult) -> dict[str, Any]:
@@ -541,9 +815,14 @@ def render_suite_regression_markdown(
     suite_name: str,
     items: list[tuple[RunResult, RunResult | None]],
     errors: list[dict[str, str]] | None = None,
+    *,
+    reference_profile: str | None = None,
+    references: dict[str, tuple[RunResult, str]] | None = None,
+    cached_run_ids: set[str] | None = None,
 ) -> str:
-    """Render a unified multi-task Suite Scorecard + Baseline Regression Delta table."""
+    """Render a unified multi-task Suite Scorecard + Baseline Regression Delta + Reference Comparison."""
     results = [cand for cand, _ in items]
+    cached_ids = cached_run_ids or set()
     lines: list[str] = [
         f"# egg-bench Suite Report: `{suite_name}`",
         "",
@@ -571,10 +850,11 @@ def render_suite_regression_markdown(
     else:
         overall = f"{passed_count}/{len(results)} PASSED"
 
+    reused_note = f", {len(cached_ids)} reused from cache" if cached_ids else ""
     lines.extend(
         [
             "",
-            f"## Suite Summary: **{overall}** ({passed_count}/{len(results)} passed, {error_count} runner error(s))",
+            f"## Suite Summary: **{overall}** ({passed_count}/{len(results)} passed, {error_count} runner error(s){reused_note})",
             "",
             "| Task | Profile | Baseline → Candidate | Score Δ | Wall Time Δ | Tokens Δ | Workers Δ | `egg-mind` | Verdict |",
             "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
@@ -583,10 +863,11 @@ def render_suite_regression_markdown(
 
     for cand, base, delta in deltas:
         cand_pass = "PASS" if cand.grade.passed else ("FAIL (timeout)" if cand.timed_out else "FAIL")
+        prof_label = f"{cand.profile} [cached]" if cand.run_id in cached_ids else cand.profile
         egg_st = _escape_md_cell(_format_egg_status(cand.telemetry))
         if base is None or delta is None:
             lines.append(
-                f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(cand.profile)} | "
+                f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(prof_label)} | "
                 f"_(no baseline)_ → {cand_pass} | - | {_format_duration(cand.wall_sec)} | "
                 f"{cand.telemetry.grand_total_usage.total_tokens:,} | {cand.telemetry.worker_count} | "
                 f"{egg_st} | {cand_pass} |"
@@ -600,12 +881,55 @@ def render_suite_regression_markdown(
         sc = delta["primary_score"]
         verdict = delta["verdict"]
         lines.append(
-            f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(cand.profile)} | "
+            f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(prof_label)} | "
             f"{base_pass} → {cand_pass} | {sc['delta']:+.4f} | "
             f"{_format_duration(w['candidate'])} ({w['pct']}) | "
             f"{t['candidate']:,} ({t['pct']}) | {wk['delta']:+d} | "
             f"{egg_st} | **{verdict}** |"
         )
+
+    if reference_profile and references is not None:
+        ref_rows: list[str] = []
+        ref_base_name = reference_profile.split("@", 1)[0]
+        for cand, _ in items:
+            if cand.profile.split("@", 1)[0] == ref_base_name:
+                continue
+            cand_pass = "PASS" if cand.grade.passed else ("FAIL (timeout)" if cand.timed_out else "FAIL")
+            ref_entry = references.get(cand.task_id)
+            if ref_entry is None:
+                ref_rows.append(
+                    f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(cand.profile)} | "
+                    f"_(no saved `{_escape_md_cell(reference_profile)}` run)_ | - → {cand_pass} | - | "
+                    f"{_format_duration(cand.wall_sec)} | {cand.telemetry.grand_total_usage.total_tokens:,} |"
+                )
+                continue
+            ref_run, ref_src = ref_entry
+            ref_delta = compute_run_delta(ref_run, cand)
+            ref_pass = "PASS" if ref_run.grade.passed else "FAIL"
+            ref_model = extract_run_model(ref_run) or "unknown"
+            ref_short_id = ref_run.run_id.split("_", 1)[0]
+            ref_tag = f"`{ref_short_id}` ({ref_src}, `{ref_model}`)"
+            w = ref_delta["wall_sec"]
+            t = ref_delta["grand_total_tokens"]
+            sc = ref_delta["primary_score"]
+            ref_rows.append(
+                f"| {_escape_md_cell(cand.task_id)} | {_escape_md_cell(cand.profile)} | "
+                f"{_escape_md_cell(ref_tag)} | {ref_pass} → {cand_pass} | {sc['delta']:+.4f} | "
+                f"{_format_duration(w['candidate'])} vs {_format_duration(w['baseline'])} ({w['pct']}) | "
+                f"{t['candidate']:,} vs {t['baseline']:,} ({t['pct']}) |"
+            )
+
+        if ref_rows:
+            lines.extend(
+                [
+                    "",
+                    f"## Comparison vs Reference (`{reference_profile}`, cached / zero re-runs)",
+                    "",
+                    "| Task | Profile | Reference Run | Ref → Candidate | Score Δ | Wall Time (Cand vs Ref) | Tokens (Cand vs Ref) |",
+                    "| --- | --- | --- | --- | ---: | ---: | ---: |",
+                    *ref_rows,
+                ]
+            )
 
     all_regressions: list[str] = []
     for cand, _, delta in deltas:
@@ -633,29 +957,59 @@ def write_suite_regression_report(
     items: list[tuple[RunResult, RunResult | None]],
     out_dir: Path,
     errors: list[dict[str, str]] | None = None,
+    *,
+    reference_profile: str | None = None,
+    references: dict[str, tuple[RunResult, str]] | None = None,
+    cached_run_ids: set[str] | None = None,
 ) -> tuple[Path, Path, bool]:
     """Write `suite_regression.md` and `suite_regression.json` into `out_dir`; returns `(md, json, any_regressed)`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     md_path = out_dir / "suite_regression.md"
     json_path = out_dir / "suite_regression.json"
+    cached_ids = cached_run_ids or set()
 
-    md_text = render_suite_regression_markdown(suite_name, items, errors=errors)
+    md_text = render_suite_regression_markdown(
+        suite_name,
+        items,
+        errors=errors,
+        reference_profile=reference_profile,
+        references=references,
+        cached_run_ids=cached_ids,
+    )
     md_path.write_text(md_text, encoding="utf-8")
 
     entries_json: list[dict[str, Any]] = []
     any_regressed = bool(errors)
+    ref_base_name = reference_profile.split("@", 1)[0] if reference_profile else None
     for cand, base in items:
         delta = compute_run_delta(base, cand) if base is not None else None
         if delta and delta["regressed"]:
             any_regressed = True
+        ref_info: dict[str, Any] | None = None
+        if (
+            ref_base_name
+            and references is not None
+            and cand.profile.split("@", 1)[0] != ref_base_name
+            and cand.task_id in references
+        ):
+            ref_run, ref_src = references[cand.task_id]
+            ref_info = {
+                "profile": reference_profile,
+                "source": ref_src,
+                "reference_run_id": ref_run.run_id,
+                "reference_model": extract_run_model(ref_run),
+                "delta": compute_run_delta(ref_run, cand),
+            }
         entries_json.append(
             {
                 "task_id": cand.task_id,
                 "profile": cand.profile,
                 "candidate_run_id": cand.run_id,
+                "cached": cand.run_id in cached_ids,
                 "baseline_run_id": base.run_id if base is not None else None,
                 "passed": cand.grade.passed,
                 "delta": delta,
+                "reference": ref_info,
             }
         )
 
@@ -664,6 +1018,7 @@ def write_suite_regression_report(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "count": len(items),
         "any_regressed": any_regressed,
+        "reference_profile": reference_profile,
         "entries": entries_json,
         "errors": list(errors or []),
     }

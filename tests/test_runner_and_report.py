@@ -27,11 +27,18 @@ from egg_bench.models import (
 )
 from egg_bench.reporting import (
     compute_run_delta,
+    extract_run_model,
+    extract_run_thinking,
+    find_cached_run,
     find_latest_matching_run,
+    find_reference_run,
+    load_pinned_baselines,
     load_run_result,
+    pin_baseline_run,
     render_ab_markdown,
     render_regression_markdown,
     render_suite_regression_markdown,
+    unpin_baseline_run,
     write_comparison_report,
     write_suite_regression_report,
 )
@@ -957,4 +964,254 @@ def test_regression_comparison_latest_lookup_and_cli_compare(
     assert s_md.is_file() and s_json.is_file()
     assert any_reg is True
     assert "REGRESSION / ERRORS" in s_md.read_text(encoding="utf-8")
+
+
+def test_pinned_baselines_cached_reuse_and_suite_reference_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runs_root = tmp_path / "runs"
+
+    def _save_run(
+        run_id: str,
+        *,
+        task_id: str = "terminal_bench/make-mips-interpreter",
+        profile: str = "vanilla",
+        started_at: str = "2026-12-21T07:01:08Z",
+        passed: bool = True,
+        score: float = 1.0,
+        wall_sec: float = 7376.0,
+        tokens: int = 45_000_000,
+        model: str = "qoherent/big-moe",
+        thinking: str = "high",
+        use_legacy_cmd_only: bool = False,
+    ) -> RunResult:
+        rdir = runs_root / run_id
+        rdir.mkdir(parents=True, exist_ok=True)
+        prov: dict[str, object] = {} if use_legacy_cmd_only else {"model": model, "thinking": thinking}
+        cmd = ["pi", "--model", model, "--thinking", thinking, "--mode", "rpc"]
+        res = RunResult(
+            run_id=run_id,
+            task_id=task_id,
+            suite=task_id.split("/", 1)[0],
+            profile=profile,
+            started_at=started_at,
+            finished_at=started_at,
+            wall_sec=wall_sec,
+            exit_code=0 if passed else 1,
+            timed_out=not passed,
+            workspace_dir=str(rdir / "workspace"),
+            run_dir=str(rdir),
+            grade=GradeResult(
+                task_id=task_id,
+                suite=task_id.split("/", 1)[0],
+                passed=passed,
+                primary_score=score,
+                primary_metric_name="reward",
+                integrity_ok=True,
+                summary="3/3 passed" if passed else "timeout",
+            ),
+            telemetry=TelemetrySummary(
+                main=SessionStats(assistant_turns=40),
+                grand_total_usage=TokenUsage(total_tokens=tokens),
+            ),
+            command=cmd,
+            provenance=prov,
+        )
+        (rdir / "result.json").write_text(json.dumps(res.to_dict(), indent=2), encoding="utf-8")
+        return res
+
+    # Legacy command-only vanilla run (old model) vs current big-moe passing run vs newer failed run
+    van_old = _save_run(
+        "20261219T090000Z_commit0_tinydb_vanilla",
+        task_id="commit0/tinydb",
+        model="qoherent/big-long-context",
+        wall_sec=772.0,
+        tokens=2_300_000,
+        use_legacy_cmd_only=True,
+    )
+    van_mips_pass = _save_run(
+        "20261221T070108Z_terminal_bench_make-mips-interpreter_vanilla",
+        started_at="2026-12-21T07:01:08Z",
+        passed=True,
+        score=1.0,
+        wall_sec=7376.0,
+        tokens=45_331_535,
+        model="qoherent/big-moe",
+    )
+    _save_run(
+        "20261221T231219Z_terminal_bench_make-mips-interpreter_vanilla",
+        started_at="2026-12-21T23:12:19Z",
+        passed=False,
+        score=0.0,
+        wall_sec=5151.0,
+        tokens=23_993_473,
+        model="qoherent/big-moe",
+    )
+    egg_mips_base = _save_run(
+        "20261222T053519Z_terminal_bench_make-mips-interpreter_eggmind-spec",
+        profile="eggmind-spec",
+        started_at="2026-12-22T05:35:19Z",
+        passed=True,
+        score=1.0,
+        wall_sec=17814.0,
+        tokens=108_620_000,
+        model="qoherent/big-moe",
+    )
+
+    assert extract_run_model(van_old) == "qoherent/big-long-context"
+    assert extract_run_thinking(van_old) == "high"
+    assert extract_run_model(van_mips_pass) == "qoherent/big-moe"
+
+    # Cached reuse ignores the newer failed run and picks the passing big-moe run
+    cached_dir, src = find_cached_run(
+        runs_root,
+        task_id="terminal_bench/make-mips-interpreter",
+        profile="vanilla",
+        model="qoherent/big-moe",
+        thinking="high",
+    )
+    assert cached_dir == Path(van_mips_pass.run_dir)
+    assert src == "cached"
+
+    # Model change invalidates cached reuse (forces fresh vanilla run on new model)
+    miss_dir, miss_src = find_cached_run(
+        runs_root,
+        task_id="commit0/tinydb",
+        profile="vanilla",
+        model="qoherent/big-moe",
+        thinking="high",
+    )
+    assert miss_dir is None
+    assert miss_src == ""
+
+    # Read-only reference lookup still finds the old passing vanilla run for tinydb (with model label)
+    ref_tinydb, ref_src = find_reference_run(
+        runs_root,
+        task_id="commit0/tinydb",
+        profile="vanilla",
+        preferred_model="qoherent/big-moe",
+    )
+    assert ref_tinydb == Path(van_old.run_dir)
+    assert ref_src == "cached"
+
+    # CLI pin / list / unpin workflow
+    assert cli_main(["pin", van_mips_pass.run_dir, "--runs-dir", str(runs_root)]) == 0
+    assert "Pinned terminal_bench/make-mips-interpreter (vanilla)" in capsys.readouterr().out
+    assert load_pinned_baselines(runs_root) == {
+        "terminal_bench/make-mips-interpreter": {"vanilla": van_mips_pass.run_id}
+    }
+    assert cli_main(["pin", "--list", "--runs-dir", str(runs_root)]) == 0
+    assert van_mips_pass.run_id in capsys.readouterr().out
+
+    pinned_dir, pinned_src = find_cached_run(
+        runs_root,
+        task_id="terminal_bench/make-mips-interpreter",
+        profile="vanilla",
+        model="qoherent/big-moe",
+        thinking="high",
+    )
+    assert pinned_dir == Path(van_mips_pass.run_dir)
+    assert pinned_src == "pinned"
+
+    # End-to-end `suite full-ab`: reuses cached vanilla without executing it, runs only eggmind-spec
+    executed_calls: list[tuple[str, str]] = []
+
+    def _fake_execute_single(task, profile, runs_root_arg, dry_run=False):
+        executed_calls.append((task.id, profile.name))
+        return _save_run(
+            f"20261222T150000Z_{task.id.replace('/', '_')}_{profile.name}",
+            task_id=task.id,
+            profile=profile.name,
+            started_at="2026-12-22T15:00:00Z",
+            passed=True,
+            score=1.0,
+            wall_sec=11000.0,
+            tokens=65_000_000,
+            model=profile.model,
+            thinking=profile.thinking,
+        )
+
+    import egg_bench.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "execute_single_run", _fake_execute_single)
+    rc_suite = cli_main(
+        [
+            "suite",
+            "full-ab",
+            "--tasks",
+            "terminal_bench/make-mips-interpreter",
+            "--runs-dir",
+            str(runs_root),
+        ]
+    )
+    assert rc_suite == 0
+    # Only eggmind-spec ran; vanilla was reused from pinned cache!
+    assert executed_calls == [("terminal_bench/make-mips-interpreter", "eggmind-spec")]
+    out_suite = capsys.readouterr().out
+    assert "vanilla [cached]" in out_suite
+    assert "Comparison vs Reference (`vanilla`, cached / zero re-runs)" in out_suite
+    assert "20261221T070108Z" in out_suite
+
+    # With --no-cache, vanilla IS executed fresh
+    executed_calls.clear()
+    rc_nocache = cli_main(
+        [
+            "suite",
+            "full-ab",
+            "--tasks",
+            "terminal_bench/make-mips-interpreter",
+            "--no-cache",
+            "--runs-dir",
+            str(runs_root),
+        ]
+    )
+    assert rc_nocache == 0
+    assert executed_calls == [
+        ("terminal_bench/make-mips-interpreter", "vanilla"),
+        ("terminal_bench/make-mips-interpreter", "eggmind-spec"),
+    ]
+
+    # End-to-end `ab --reuse-vanilla`: only executes eggmind-spec
+    batch_calls: list[tuple[str, str]] = []
+
+    def _fake_execute_batch(jobs, runs_root, max_parallel=1, dry_run=False):
+        out = []
+        for task, profile in jobs:
+            batch_calls.append((task.id, profile.name))
+            out.append(egg_mips_base)
+        return out
+
+    monkeypatch.setattr(cli_mod, "execute_batch", _fake_execute_batch)
+    rc_ab = cli_main(
+        [
+            "ab",
+            "--task",
+            "terminal_bench/make-mips-interpreter",
+            "--profiles",
+            "vanilla",
+            "eggmind-spec",
+            "--reuse-vanilla",
+            "--runs-dir",
+            str(runs_root),
+        ]
+    )
+    assert rc_ab == 0
+    assert batch_calls == [("terminal_bench/make-mips-interpreter", "eggmind-spec")]
+
+    # Unpin cleans up baselines.yaml
+    assert cli_main(
+        [
+            "pin",
+            "--unpin",
+            "terminal_bench/make-mips-interpreter",
+            "vanilla",
+            "--runs-dir",
+            str(runs_root),
+        ]
+    ) == 0
+    assert load_pinned_baselines(runs_root) == {}
+    assert unpin_baseline_run(runs_root, "terminal_bench/make-mips-interpreter", "vanilla") is False
+
 
