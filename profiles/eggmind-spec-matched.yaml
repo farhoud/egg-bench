@@ -1,6 +1,6 @@
 name: eggmind-spec-matched
-description: Matched-model egg-mind + subzero profile for apples-to-apples Build-to-Spec A/B vs vanilla (all workers on big-long-context)
-model: qoherent/big-long-context
+description: Matched-model egg-mind + subzero profile for apples-to-apples Build-to-Spec A/B vs vanilla (all workers on big-moe)
+model: qoherent/big-moe
 thinking: high
 launch_mode: rpc
 runtime: docker
@@ -11,14 +11,14 @@ extensions:
   - ${EGG_MIND_DIR}/extensions/pi/index.mjs
   - ${SUBZERO_EXT}
 timeout_sec: 0
-idle_timeout_sec: 0
+idle_timeout_sec: 1800
 exclude_tools:
   - ask_user*
 user_input_policy: auto
 max_auto_continues: 5
 worker_parallel: null
 model_parallel:
-  qoherent/big-long-context: 1
+  qoherent/big-moe: 1
 extra_pi_args: []
 env:
   EGG_MIND_BIN: ${EGG_MIND_BIN}
@@ -28,9 +28,9 @@ subzero_yaml:
     heartbeat: 600
   models:
     tiers:
-      small: { host: pi, model: qoherent/big-long-context, thinking: medium }
-      medium: { host: pi, model: qoherent/big-long-context, thinking: high }
-      large: { host: pi, model: qoherent/big-long-context, thinking: high }
+      small: { host: pi, model: qoherent/big-moe, thinking: medium }
+      medium: { host: pi, model: qoherent/big-moe, thinking: high }
+      large: { host: pi, model: qoherent/big-moe, thinking: high }
   skills:
     egg-mind-explorer: ${EGG_MIND_DIR}/skills/egg-mind-explorer
     egg-mind-builder: ${EGG_MIND_DIR}/skills/egg-mind-builder
@@ -42,7 +42,7 @@ subzero_yaml:
       skills: [egg-mind-explorer]
       tools: [read, bash, egg_interfaces, egg_inspect, egg_submit, egg_observe]
       idle_timeout: 900
-      max_turns: 50
+      max_turns: 70
       max_tokens: 20000000
       tier: small
     builder:

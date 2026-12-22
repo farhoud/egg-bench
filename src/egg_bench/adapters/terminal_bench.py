@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,105 @@ from egg_bench.docker_runtime import (
 )
 from egg_bench.models import AgentProfile, GradeResult, PreparedWorkspace, TaskSpec
 
-_EXCLUDED_TOP_LEVEL = frozenset({"solution.sh", "solution.yaml", ".git"})
+_EXCLUDED_TOP_LEVEL = frozenset({"solution", "solution.sh", "solution.yaml", ".git"})
+_DOCKERFILE_WORKDIR_RE = re.compile(r"^\s*WORKDIR\s+([^\s#]+)", re.IGNORECASE | re.MULTILINE)
+
+
+def _detect_task_layout(
+    task_dir: Path,
+    configured_dockerfile: str = "",
+    configured_tests_subdir: str = "tests",
+    configured_test_script: str = "",
+    configured_workdir: str = "",
+) -> tuple[Path, str, str, str, str]:
+    """Resolve (build_src_dir, dockerfile_rel, tests_subdir, test_script, workdir) for TB 1.0 or Harbor 2.0."""
+    tests_subdir = (configured_tests_subdir or "tests").strip()
+
+    # 1) Resolve Dockerfile and Docker build context (Harbor `environment/Dockerfile` vs root `Dockerfile`)
+    dockerfile_rel = (configured_dockerfile or "").strip()
+    build_src_dir = task_dir
+    if dockerfile_rel:
+        cand = task_dir / dockerfile_rel
+        if cand.is_file():
+            if cand.parent.resolve() != task_dir.resolve():
+                build_src_dir = cand.parent
+                dockerfile_rel = cand.name
+        elif (task_dir / "environment" / "Dockerfile").is_file():
+            build_src_dir = task_dir / "environment"
+            dockerfile_rel = "Dockerfile"
+    else:
+        if (task_dir / "environment" / "Dockerfile").is_file():
+            build_src_dir = task_dir / "environment"
+            dockerfile_rel = "Dockerfile"
+        elif (task_dir / "Dockerfile").is_file():
+            build_src_dir = task_dir
+            dockerfile_rel = "Dockerfile"
+        else:
+            dockerfile_rel = "Dockerfile"
+
+    # 2) Resolve verifier test script (`run-tests.sh` / `test.sh` / `test_outputs.py`)
+    tests_path = task_dir / tests_subdir
+    test_script = (configured_test_script or "").strip()
+    if not test_script or (tests_path.is_dir() and not (tests_path / test_script).is_file()):
+        if tests_path.is_dir():
+            for cand_script in ("test.sh", "run-tests.sh", "test_outputs.py"):
+                if (tests_path / cand_script).is_file():
+                    test_script = cand_script
+                    break
+        if not test_script:
+            test_script = "run-tests.sh"
+
+    # 3) Resolve workdir (respect explicit workdir, or parse WORKDIR from Dockerfile when empty/'auto')
+    workdir = (configured_workdir or "").strip()
+    if not workdir or workdir.lower() == "auto":
+        df_file = build_src_dir / dockerfile_rel
+        detected_wd = ""
+        if df_file.is_file():
+            try:
+                matches = _DOCKERFILE_WORKDIR_RE.findall(df_file.read_text(encoding="utf-8", errors="replace"))
+                if matches:
+                    detected_wd = matches[-1].strip().strip('"').strip("'")
+            except OSError:
+                pass
+        workdir = detected_wd or "/app"
+
+    return build_src_dir, dockerfile_rel, tests_subdir, test_script, workdir
+
+
+def _read_upstream_prompt(task_dir: Path) -> str:
+    """Read official instruction text from `instruction.md` (Harbor 2.0) or `task.yaml` (TB 1.0)."""
+    inst_md = task_dir / "instruction.md"
+    if inst_md.is_file():
+        txt = inst_md.read_text(encoding="utf-8", errors="replace").strip()
+        if txt:
+            return txt
+    task_yaml = task_dir / "task.yaml"
+    if task_yaml.is_file():
+        try:
+            meta = yaml.safe_load(task_yaml.read_text(encoding="utf-8")) or {}
+            if isinstance(meta, dict):
+                txt = str(meta.get("instruction") or "").strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_reward_value(text: str) -> float | None:
+    """Parse Harbor `/logs/verifier/reward.txt` numeric score (e.g. '1', '0', '0.75')."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for line in reversed(raw.splitlines()):
+        tok = line.strip()
+        if not tok:
+            continue
+        try:
+            return float(tok)
+        except ValueError:
+            continue
+    return None
 
 
 def _slugify(value: str) -> str:
@@ -85,7 +184,10 @@ def build_docker_overlay_dockerfile(
         "COPY --from=egg-bench-agent /root/.agents/subzero.yaml /root/.agents/subzero.yaml\n"
         "\n"
         "RUN ln -sf /opt/egg-bench-pi/bin/pi /usr/local/bin/pi && \\\n"
-        "    mkdir -p /pi-agent /egg-bench-sessions /root/.agents\n"
+        "    mkdir -p /pi-agent /egg-bench-sessions /root/.agents && \\\n"
+        "    if ! command -v ps >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then \\\n"
+        "        apt-get update -qq && apt-get install -y --no-install-recommends procps >/dev/null 2>&1 && rm -rf /var/lib/apt/lists/* || true; \\\n"
+        "    fi\n"
         "\n"
         "ENV PI_CODING_AGENT_DIR=/pi-agent \\\n"
         "    EGG_MIND_DIR=/opt/egg-mind \\\n"
@@ -265,6 +367,17 @@ def build_docker_grade_cmd(
     return cp_cmd, exec_cmd
 
 
+def build_docker_export_workspace_cmd(
+    container_name: str,
+    workdir: str,
+    dest_dir: Path,
+) -> list[str]:
+    """Construct `docker cp <container>:<workdir>/. <dest_dir>` to snapshot the container workspace."""
+    norm_wd = workdir.rstrip("/")
+    src_spec = f"{container_name}:{norm_wd}/." if norm_wd else f"{container_name}:/."
+    return ["docker", "cp", src_spec, str(Path(dest_dir).resolve())]
+
+
 def build_docker_rm_cmd(container_name: str) -> list[str]:
     return ["docker", "rm", "-f", container_name]
 
@@ -325,24 +438,156 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             return mode == "host"
         return self._last_execution_mode == "host"
 
+    @classmethod
+    def prepare_task_dir(
+        cls,
+        *,
+        slug: str,
+        repo_url: str,
+        repo_subdir: str | None = None,
+        repo_ref: str = "main",
+        dest_dir: Path | None = None,
+        local_mirror: Path | None = None,
+        force: bool = False,
+        root: Path | None = None,
+    ) -> Path:
+        """Sparse-clone a Terminal-Bench / Harbor task directory into `.cache/terminal-bench/<slug>`."""
+        base = (root or repo_root()).resolve()
+        clean_slug = _slugify(slug)
+        target = (
+            Path(dest_dir).expanduser().resolve()
+            if dest_dir is not None
+            else (base / ".cache" / "terminal-bench" / clean_slug).resolve()
+        )
+
+        # Already cached and valid?
+        if not force and target.is_dir() and (
+            (target / "Dockerfile").is_file() or (target / "environment" / "Dockerfile").is_file()
+        ):
+            return target
+
+        subdir = (repo_subdir or clean_slug).strip().strip("/")
+
+        # Optional local mirror fast path
+        if local_mirror is not None:
+            mirror_path = Path(local_mirror).expanduser().resolve()
+            cand = mirror_path / subdir if subdir and (mirror_path / subdir).is_dir() else mirror_path
+            if cand.is_dir() and (
+                (cand / "Dockerfile").is_file() or (cand / "environment" / "Dockerfile").is_file()
+            ):
+                if target.exists():
+                    shutil.rmtree(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(cand, target, ignore=shutil.ignore_patterns(".git"))
+                return target
+
+        if not repo_url or not repo_url.strip():
+            raise ValueError(f"Cannot auto-fetch Terminal-Bench task '{slug}': missing repo_url")
+
+        with tempfile.TemporaryDirectory(prefix=f"egg-bench-tb-fetch-{clean_slug}-") as tmp:
+            clone_dir = Path(tmp) / "repo"
+            clone_cmd = [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--filter=blob:none",
+                "--sparse",
+                "--branch",
+                repo_ref,
+                repo_url.strip(),
+                str(clone_dir),
+            ]
+            proc = subprocess.run(clone_cmd, capture_output=True, text=True, timeout=180, check=False)
+            if proc.returncode != 0:
+                # Retry without --filter=blob:none (older git/servers or local file:// repos)
+                fallback_cmd = [
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--sparse",
+                    "--branch",
+                    repo_ref,
+                    repo_url.strip(),
+                    str(clone_dir),
+                ]
+                proc = subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=180, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to clone Terminal-Bench repo {repo_url!r} (ref={repo_ref!r}): {proc.stderr.strip()}"
+                    )
+
+            if subdir:
+                sp = subprocess.run(
+                    ["git", "-C", str(clone_dir), "sparse-checkout", "set", subdir],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                if sp.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed git sparse-checkout for '{subdir}' in {repo_url!r}: {sp.stderr.strip()}"
+                    )
+                src_task = clone_dir / subdir
+            else:
+                src_task = clone_dir
+
+            if not src_task.is_dir():
+                raise FileNotFoundError(
+                    f"Terminal-Bench task subdir '{subdir}' not found in {repo_url!r} (ref={repo_ref!r})"
+                )
+
+            if target.exists():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_task, target, ignore=shutil.ignore_patterns(".git"))
+
+        return target
+
+    def _resolve_task_dir(self, task: TaskSpec) -> Path:
+        task_dir_raw = str(task.raw.get("task_dir") or "").strip()
+        if task_dir_raw:
+            cand = Path(task_dir_raw).expanduser().resolve()
+            if cand.is_dir():
+                return cand
+        else:
+            cand = None
+
+        repo_url = str(task.raw.get("repo_url") or "").strip()
+        auto_prepare = bool(task.raw.get("auto_prepare", True))
+        if repo_url and auto_prepare:
+            slug = task.id.split("/", 1)[-1] if "/" in task.id else task.id
+            repo_subdir = str(task.raw.get("repo_subdir") or slug).strip()
+            repo_ref = str(task.raw.get("repo_ref") or "main").strip() or "main"
+            mirror_raw = str(task.raw.get("local_mirror") or "").strip()
+            local_mirror = Path(mirror_raw).expanduser().resolve() if mirror_raw else None
+            return self.prepare_task_dir(
+                slug=slug,
+                repo_url=repo_url,
+                repo_subdir=repo_subdir,
+                repo_ref=repo_ref,
+                dest_dir=cand,
+                local_mirror=local_mirror,
+            )
+
+        if cand is not None:
+            raise FileNotFoundError(
+                f"Terminal-Bench task_dir does not exist: {cand}. "
+                "Set task_dir in task YAML, provide repo_url for auto-fetch, or run egg-bench import-tb <path>"
+            )
+        raise ValueError(
+            "Set task_dir or repo_url in task YAML, or run egg-bench import-tb <path>"
+        )
+
     def prepare(
         self,
         task: TaskSpec,
         run_dir: Path,
         profile: AgentProfile,
     ) -> PreparedWorkspace:
-        task_dir_raw = str(task.raw.get("task_dir") or "").strip()
-        if not task_dir_raw:
-            raise ValueError(
-                "Set task_dir in task YAML or run egg-bench import-tb <path>"
-            )
-
-        task_dir = Path(task_dir_raw).expanduser().resolve()
-        if not task_dir.exists() or not task_dir.is_dir():
-            raise FileNotFoundError(
-                f"Terminal-Bench task_dir does not exist: {task_dir}. "
-                "Set task_dir in task YAML or run egg-bench import-tb <path>"
-            )
+        task_dir = self._resolve_task_dir(task)
 
         execution_mode = str(task.raw.get("execution_mode", "docker")).strip().lower()
         if execution_mode not in ("docker", "host"):
@@ -351,18 +596,28 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             )
         self._last_execution_mode = execution_mode
 
-        tests_subdir = str(task.raw.get("tests_subdir") or "tests").strip()
-        test_script = str(task.raw.get("test_script") or "run-tests.sh").strip()
-        dockerfile = str(task.raw.get("dockerfile") or "Dockerfile").strip()
-        workdir = str(task.raw.get("workdir") or "/app").strip()
+        build_src_dir, dockerfile, tests_subdir, test_script, workdir = _detect_task_layout(
+            task_dir,
+            configured_dockerfile=str(task.raw.get("dockerfile") or ""),
+            configured_tests_subdir=str(task.raw.get("tests_subdir") or "tests"),
+            configured_test_script=str(task.raw.get("test_script") or ""),
+            configured_workdir=str(task.raw.get("workdir") or ""),
+        )
         tests_source_dir = task_dir / tests_subdir
+
+        # Prefer official upstream instruction.md / task.yaml prompt when enabled (keeps prompt 100% authentic)
+        resolved_prompt = task.prompt
+        if bool(task.raw.get("use_upstream_prompt", False)):
+            upstream_prompt = _read_upstream_prompt(task_dir)
+            if upstream_prompt:
+                resolved_prompt = upstream_prompt
 
         run_dir = Path(run_dir).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         build_ctx = run_dir / "build_ctx"
         if build_ctx.exists():
             shutil.rmtree(build_ctx)
-        _copy_build_context(task_dir, build_ctx, tests_subdir=tests_subdir)
+        _copy_build_context(build_src_dir, build_ctx, tests_subdir=tests_subdir)
 
         workspace_dir = run_dir / "workspace"
         if workspace_dir.exists():
@@ -423,7 +678,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
         docker_agent_cmd = build_docker_agent_cmd(
             container_name=container_name,
             profile=profile,
-            prompt=task.prompt,
+            prompt=resolved_prompt,
             workdir=workdir,
             use_container_runtime=True,
         )
@@ -492,7 +747,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             suite=self.suite,
             workspace_dir=workspace_dir,
             run_dir=run_dir,
-            prompt=task.prompt,
+            prompt=resolved_prompt,
             metadata=metadata,
         )
 
@@ -618,11 +873,17 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             workdir=workdir,
         )
 
+        export_workspace_cmd = build_docker_export_workspace_cmd(
+            container_name=container_name,
+            workdir=workdir,
+            dest_dir=prepared.workspace_dir,
+        )
         planned = {
             "build": build_cmd,
             "build_overlay": build_overlay_cmd,
             "run": run_cmd,
             "agent": agent_cmd,
+            "export_workspace": export_workspace_cmd,
             "grade_cp": cp_cmd,
             "grade_exec": grade_exec_cmd,
         }
@@ -730,8 +991,12 @@ class TerminalBenchAdapter(BenchmarkAdapter):
                 for a in agents_cfg.values()
             )
             if uses_worktree:
+                # Strip nested `.git` directories (e.g. cloned sub-repos like `/app/doomgeneric`) before
+                # initializing the synthetic baseline repo so they are committed as normal tracked files
+                # instead of broken `160000` gitlinks that appear empty inside Subzero builder worktrees.
                 git_init_script = (
                     "if command -v git >/dev/null 2>&1 && ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then "
+                    "find . -mindepth 2 -name .git -exec rm -rf {} + 2>/dev/null || true; "
                     "git init -b main && git config user.name egg-bench && git config user.email egg-bench@local && "
                     "printf '.agents/subzero/\\n.egg-memory/\\n' >> .gitignore && "
                     "git add -A && git -c commit.gpgsign=false commit --allow-empty -m 'Terminal-Bench baseline'; "
@@ -761,17 +1026,18 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             idle_timeout_sec=profile.idle_timeout_sec,
             activity_paths=[session_dir],
         )
-        if timed_out:
-            subprocess.run(
-                build_docker_rm_cmd(container_name),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            prepared.metadata["container_started"] = False
-            prepared.metadata["timed_out"] = True
-        else:
-            # Copy subzero worker logs & egg-mind state out for unified telemetry accounting
+        # Snapshot the container's entire workdir into `prepared.workspace_dir` before grading injects
+        # hidden `/tests` and before `cleanup()` (or timeout removal) deletes the container.
+        prepared.workspace_dir.mkdir(parents=True, exist_ok=True)
+        export_proc = subprocess.run(
+            export_workspace_cmd,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if export_proc.returncode != 0:
+            # Fallback: still salvage subzero worker logs & egg-mind state for unified telemetry
             for rel_src, rel_dst in (
                 (".agents/subzero", prepared.workspace_dir / ".agents"),
                 (".egg-memory", prepared.workspace_dir),
@@ -786,8 +1052,20 @@ class TerminalBenchAdapter(BenchmarkAdapter):
                     ],
                     capture_output=True,
                     text=True,
+                    timeout=60,
                     check=False,
                 )
+
+        if timed_out:
+            subprocess.run(
+                build_docker_rm_cmd(container_name),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            prepared.metadata["container_started"] = False
+            prepared.metadata["timed_out"] = True
+        else:
             # On native Linux, TB containers run as root; hand ownership of bind-mounted logs back to host UID
             if sys.platform.startswith("linux") and hasattr(os, "getuid") and os.getuid() != 0:
                 uid, gid = os.getuid(), os.getgid()
@@ -865,9 +1143,9 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             if (build_ctx / tests_subdir).exists():
                 integrity_ok = False
                 integrity_issues.append(f"Hidden tests leaked into build_ctx: {tests_subdir}")
-            if (build_ctx / "solution.sh").exists():
+            if (build_ctx / "solution.sh").exists() or (build_ctx / "solution").exists():
                 integrity_ok = False
-                integrity_issues.append("Oracle solution.sh leaked into build_ctx")
+                integrity_issues.append("Oracle solution leaked into build_ctx")
 
         if not hidden_tests_dir or not hidden_tests_dir.exists():
             integrity_ok = False
@@ -1000,6 +1278,13 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             test_script=test_script,
             workdir=workdir,
         )
+        # Ensure Harbor verifier log directory exists before executing test.sh
+        subprocess.run(
+            ["docker", "exec", container_name, "mkdir", "-p", "/logs/verifier"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         cp_proc = subprocess.run(cp_cmd, capture_output=True, text=True, check=False)
         if cp_proc.returncode != 0:
             return GradeResult(
@@ -1020,6 +1305,17 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             )
 
         exec_proc = subprocess.run(exec_cmd, capture_output=True, text=True, check=False)
+        # Check Harbor `/logs/verifier/reward.txt` if produced by test.sh
+        reward_value: float | None = None
+        rew_proc = subprocess.run(
+            ["docker", "exec", container_name, "cat", "/logs/verifier/reward.txt"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if rew_proc.returncode == 0:
+            reward_value = _parse_reward_value(rew_proc.stdout)
+
         return self._finalize_grade(
             task=task,
             execution_mode="docker",
@@ -1029,6 +1325,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             stderr=exec_proc.stderr,
             integrity_ok=integrity_ok,
             integrity_issues=integrity_issues,
+            reward_value=reward_value,
         )
 
     def _finalize_grade(
@@ -1041,6 +1338,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
         stderr: str,
         integrity_ok: bool,
         integrity_issues: list[str],
+        reward_value: float | None = None,
     ) -> GradeResult:
         combined = f"{stdout}\n{stderr}".strip()
         counts = parse_pytest_summary(combined)
@@ -1049,8 +1347,12 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             round(counts["passed"] / total_pytest, 6) if total_pytest > 0 else None
         )
 
-        passed = integrity_ok and returncode == 0
-        primary_score = 1.0 if passed else 0.0
+        if reward_value is not None:
+            passed = integrity_ok and reward_value >= 1.0
+            primary_score = round(reward_value, 6) if integrity_ok else 0.0
+        else:
+            passed = integrity_ok and returncode == 0
+            primary_score = 1.0 if passed else 0.0
 
         metrics: dict[str, Any] = {
             "execution_mode": execution_mode,
@@ -1060,8 +1362,12 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             "pytest_pass_rate": pytest_fraction,
             "output_tail": combined[-2000:],
         }
+        if reward_value is not None:
+            metrics["verifier_reward"] = reward_value
 
         summary_parts = [f"exit_code={returncode}"]
+        if reward_value is not None:
+            summary_parts.append(f"reward={reward_value:g}")
         if pytest_fraction is not None:
             summary_parts.append(
                 f"pytest={counts['passed']}/{total_pytest} ({pytest_fraction:.3f})"
@@ -1144,9 +1450,9 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             slug = _slugify(src.name)
             final_task_id = f"terminal_bench/{slug}"
 
-        # Detect Dockerfile or docker-compose file
+        # Detect Dockerfile (Harbor 2.0 `environment/Dockerfile` or TB 1.0 root `Dockerfile`)
         dockerfile = "Dockerfile"
-        for candidate in ("Dockerfile", "docker-compose.yaml", "docker-compose.yml"):
+        for candidate in ("environment/Dockerfile", "Dockerfile", "docker-compose.yaml", "docker-compose.yml"):
             if (src / candidate).exists():
                 dockerfile = candidate
                 break
@@ -1159,6 +1465,14 @@ class TerminalBenchAdapter(BenchmarkAdapter):
                 if (tests_path / script_candidate).exists():
                     test_script = script_candidate
                     break
+
+        _, _, _, _, detected_workdir = _detect_task_layout(
+            src,
+            configured_dockerfile=dockerfile,
+            configured_tests_subdir=tests_subdir,
+            configured_test_script=test_script,
+            configured_workdir=str(meta.get("workdir") or ""),
+        )
 
         timeout_raw = meta.get("max_agent_timeout_sec")
         if timeout_raw is None:
@@ -1194,7 +1508,7 @@ class TerminalBenchAdapter(BenchmarkAdapter):
             "description": description,
             "task_dir": task_dir_value,
             "dockerfile": dockerfile,
-            "workdir": str(meta.get("workdir") or "/app"),
+            "workdir": detected_workdir,
             "tests_subdir": tests_subdir,
             "test_script": test_script,
             "docker_build_args": {},

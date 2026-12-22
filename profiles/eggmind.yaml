@@ -1,6 +1,6 @@
 name: eggmind
 description: Pi with egg-mind v0.7.0 + subzero dist-pi-package (explorer/builder/critic swarm)
-model: qoherent/big-long-context
+model: qoherent/big-moe
 thinking: high
 launch_mode: rpc
 runtime: docker
@@ -11,14 +11,14 @@ extensions:
   - ${EGG_MIND_DIR}/extensions/pi/index.mjs
   - ${SUBZERO_EXT}
 timeout_sec: 0
-idle_timeout_sec: 0
+idle_timeout_sec: 1800
 exclude_tools:
   - ask_user*
 user_input_policy: auto
 max_auto_continues: 5
 worker_parallel: null
 model_parallel:
-  qoherent/big-long-context: 1
+  qoherent/big-moe: 1
   qoherent/qwen3.8-flash-next: 2
 extra_pi_args: []
 env:
@@ -31,7 +31,7 @@ subzero_yaml:
     tiers:
       small: { host: pi, model: qoherent/qwen3.8-flash-next, thinking: medium }
       medium: { host: pi, model: qoherent/qwen3.8-flash-next, thinking: high }
-      large: { host: pi, model: qoherent/big-long-context, thinking: high }
+      large: { host: pi, model: qoherent/big-moe, thinking: high }
   skills:
     egg-mind-explorer: ${EGG_MIND_DIR}/skills/egg-mind-explorer
     egg-mind-builder: ${EGG_MIND_DIR}/skills/egg-mind-builder
@@ -43,7 +43,7 @@ subzero_yaml:
       skills: [egg-mind-explorer]
       tools: [read, bash, egg_interfaces, egg_inspect, egg_submit, egg_observe]
       idle_timeout: 900
-      max_turns: 50
+      max_turns: 70
       max_tokens: 20000000
       tier: small
     builder:

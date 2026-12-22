@@ -11,7 +11,7 @@ from typing import Any
 class AgentProfile:
     name: str
     description: str
-    model: str = "qoherent/big-long-context"
+    model: str = "qoherent/big-moe"
     thinking: str = "high"
     launch_mode: str = "print"  # "print" | "rpc"
     no_extensions: bool = False

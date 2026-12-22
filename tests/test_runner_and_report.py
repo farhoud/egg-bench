@@ -138,7 +138,7 @@ def test_apply_parallelism_overrides_and_validation() -> None:
     assert updated.timeout_sec == 1800
     assert updated.worker_parallel == 2
     assert updated.model_parallel["qoherent/custom-fast"] == 3
-    assert updated.model_parallel["qoherent/big-long-context"] == 1
+    assert updated.model_parallel["qoherent/big-moe"] == 1
 
     with pytest.raises(ValueError, match="worker_parallel"):
         apply_parallelism_overrides(base, worker_parallel=0)
@@ -176,7 +176,7 @@ def test_write_subzero_config_caps_worker_parallel_and_merges_model_parallel(tmp
     assert written_default.is_file()
     doc_default = yaml.safe_load(written_default.read_text(encoding="utf-8"))
     assert doc_default["models"]["parallel"] == {
-        "qoherent/big-long-context": 1,
+        "qoherent/big-moe": 1,
         "qoherent/qwen3.8-flash-next": 2,
     }
     assert set(doc_default["models"]["tiers"].keys()) == {"small", "medium", "large"}
@@ -190,7 +190,7 @@ def test_write_subzero_config_caps_worker_parallel_and_merges_model_parallel(tmp
     assert written == ws1 / ".agents" / "subzero.yaml"
     doc = yaml.safe_load(written.read_text(encoding="utf-8"))
     assert doc["models"]["parallel"] == {
-        "qoherent/big-long-context": 1,
+        "qoherent/big-moe": 1,
         "qoherent/qwen3.8-flash-next": 1,
     }
 
@@ -219,7 +219,7 @@ def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> No
     print_profile = AgentProfile(
         name="vanilla",
         description="baseline",
-        model="qoherent/big-long-context",
+        model="qoherent/big-moe",
         thinking="high",
         launch_mode="print",
         no_mcp=True,
@@ -233,7 +233,7 @@ def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> No
         "--session-dir",
         str(session_dir),
         "--model",
-        "qoherent/big-long-context",
+        "qoherent/big-moe",
         "--thinking",
         "high",
         "--no-mcp",
@@ -251,7 +251,7 @@ def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> No
     rpc_profile = AgentProfile(
         name="eggmind",
         description="swarm",
-        model="qoherent/big-long-context",
+        model="qoherent/big-moe",
         thinking="high",
         launch_mode="rpc",
         no_mcp=True,
@@ -265,7 +265,7 @@ def test_build_pi_command_print_and_rpc_and_compose_prompt(tmp_path: Path) -> No
         "--session-dir",
         str(session_dir),
         "--model",
-        "qoherent/big-long-context",
+        "qoherent/big-moe",
         "--thinking",
         "high",
         "--no-mcp",
@@ -342,9 +342,27 @@ def test_extension_ui_request_policies_and_auto_continue_rules() -> None:
     assert handle_extension_ui_request({"type": "extension_ui_request", "id": "n1", "method": "notify", "message": "hi"}) is None
     assert handle_extension_ui_request({"type": "extension_ui_request", "id": "s1", "method": "setStatus", "statusKey": "k"}) is None
 
-    # Auto-continue triggers symmetrically on transient errors & confirmation questions, never on clean finish
-    cont, reason, _ = should_auto_continue("error", "partial", "auto", used=0, max_continues=3)
+    # Auto-continue triggers symmetrically on transient errors & confirmation questions, never on clean finish or permanent 4xx
+    cont, reason, _ = should_auto_continue("error", "partial", "auto", used=0, max_continues=3, error_message="502 Bad Gateway")
     assert cont is True and reason == "transient_error"
+    cont, reason, _ = should_auto_continue(
+        "error",
+        "",
+        "auto",
+        used=0,
+        max_continues=3,
+        error_message='400: {"message":"The gateway has no model called big-long-context","type":"invalid_request_error","code":"400"}',
+    )
+    assert cont is False and reason == "permanent_error"
+    cont, reason, _ = should_auto_continue(
+        "error",
+        "",
+        "auto",
+        used=0,
+        max_continues=3,
+        error_message="401 Unauthorized: invalid_api_key",
+    )
+    assert cont is False and reason == "permanent_error"
     cont, reason, _ = should_auto_continue("stop", "Finished Phase 1. Would you like me to proceed?", "auto", used=1, max_continues=3)
     assert cont is True and reason == "user_question_pause"
     cont, _, _ = should_auto_continue("stop", "All 180 tests pass and mypy has 0 errors.", "auto", used=0, max_continues=3)

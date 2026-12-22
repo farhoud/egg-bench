@@ -34,7 +34,9 @@ def test_all_shipped_profiles_load_and_validate() -> None:
         assert profile.name
         assert profile.launch_mode in VALID_LAUNCH_MODES
         assert profile.timeout_sec >= 0
-        assert profile.idle_timeout_sec >= 0
+        assert profile.idle_timeout_sec >= 600, (
+            f"{profile.name} should enable a default parent idle_timeout_sec (>= 600s) against hung bash calls"
+        )
         if profile.worker_parallel is not None:
             assert profile.worker_parallel >= 1
         for k, v in profile.model_parallel.items():
@@ -87,7 +89,7 @@ def test_all_shipped_profiles_load_and_validate() -> None:
     assert eggmind.launch_mode == "rpc"
     assert eggmind.worker_parallel is None
     assert eggmind.model_parallel == {
-        "qoherent/big-long-context": 1,
+        "qoherent/big-moe": 1,
         "qoherent/qwen3.8-flash-next": 2,
     }
     assert eggmind.subzero_yaml is not None
@@ -96,7 +98,7 @@ def test_all_shipped_profiles_load_and_validate() -> None:
     matched = load_profile("eggmind-spec-matched", root=root)
     assert matched.model == vanilla.model
     assert matched.worker_parallel is None
-    assert matched.model_parallel == {"qoherent/big-long-context": 1}
+    assert matched.model_parallel == {"qoherent/big-moe": 1}
     assert matched.subzero_yaml is not None
     assert matched.subzero_yaml["agents"]["builder"]["tier"] == "large"
     assert matched.subzero_yaml["agents"]["critic"]["tier"] == "large"

@@ -1,13 +1,19 @@
 id: terminal_bench/make-mips-interpreter
 suite: terminal_bench
 description: Terminal-Bench 2.0 — Build a MIPS ELF interpreter (vm.js) that boots and renders Doom
-# Point `task_dir` to a local Terminal-Bench task folder (containing task.yaml, Dockerfile, tests/),
-# or import one automatically via `egg-bench import-tb <path_to_task_dir>`.
+# Automatically sparse-cloned from upstream terminal-bench-2 into `.cache/terminal-bench/make-mips-interpreter`
+# on first run (override with `task_dir` or `TB2_MIRROR` for offline/local checkouts).
 task_dir: ""
-dockerfile: Dockerfile
-workdir: /app
+repo_url: https://github.com/laude-institute/terminal-bench-2.git
+repo_ref: main
+repo_subdir: make-mips-interpreter
+local_mirror: ${TB2_MIRROR:-}
+auto_prepare: true
+use_upstream_prompt: true
+dockerfile: environment/Dockerfile
+workdir: auto
 tests_subdir: tests
-test_script: run-tests.sh
+test_script: test.sh
 docker_build_args: {}
 docker_run_args: []
 timeout_sec: 0

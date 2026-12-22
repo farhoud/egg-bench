@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import pytest
 
 from egg_bench.adapters.terminal_bench import (
     TerminalBenchAdapter,
+    _parse_reward_value,
     build_docker_agent_cmd,
     build_docker_build_cmd,
+    build_docker_export_workspace_cmd,
     build_docker_grade_cmd,
     build_docker_overlay_dockerfile,
     build_docker_rm_cmd,
@@ -177,6 +180,12 @@ def test_prepare_excludes_tests_and_solution_and_supports_host_pi(tmp_path: Path
     assert planned["build"][:3] == ["docker", "build", "-t"]
     assert planned["run"][:3] == ["docker", "run", "-d"]
     assert planned["grade_cp"][:2] == ["docker", "cp"]
+    assert planned["export_workspace"] == [
+        "docker",
+        "cp",
+        f"{prepared.metadata['container_name']}:/app/.",
+        str(prepared.workspace_dir.resolve()),
+    ]
     assert planned["grade_exec"][:2] == ["docker", "exec"]
     assert "/tests/run-tests.sh" in planned["grade_exec"]
 
@@ -253,6 +262,12 @@ def test_docker_command_builders(tmp_path: Path) -> None:
         "/tests/run-tests.sh",
     ]
 
+    assert build_docker_export_workspace_cmd("egg-bench-tb-demo-r1", "/app", tmp_path / "ws") == [
+        "docker",
+        "cp",
+        "egg-bench-tb-demo-r1:/app/.",
+        str((tmp_path / "ws").resolve()),
+    ]
     assert build_docker_rm_cmd("egg-bench-tb-demo-r1") == [
         "docker",
         "rm",
@@ -373,3 +388,84 @@ def test_terminal_bench_uses_overlay_image_sterile_pi_agent_env_and_rpc(
     assert "--no-skills" in v_agent
     assert CONTAINER_SUBZERO_EXT not in v_agent
     assert f"{CONTAINER_EGG_MIND_DIR}/extensions/pi/index.mjs" not in v_agent
+
+
+def test_harbor_v2_layout_auto_fetch_and_reward_grading(tmp_path: Path) -> None:
+    """Verify Harbor 2.0 (`environment/Dockerfile`, `solution/`, `instruction.md`, `tests/test.sh`) + sparse auto-fetch."""
+    upstream_repo = tmp_path / "upstream-tb2"
+    task_root = upstream_repo / "demo-mips"
+    (task_root / "environment").mkdir(parents=True)
+    (task_root / "tests").mkdir(parents=True)
+    (task_root / "solution").mkdir(parents=True)
+
+    (task_root / "instruction.md").write_text(
+        "Official Harbor 2.0 prompt: write `/workspace/out.txt`.\n",
+        encoding="utf-8",
+    )
+    (task_root / "environment" / "Dockerfile").write_text(
+        "FROM python:3.12-slim\n"
+        "WORKDIR /workspace\n"
+        "COPY data.bin /workspace/data.bin\n",
+        encoding="utf-8",
+    )
+    (task_root / "environment" / "data.bin").write_bytes(b"ELF-DEMO")
+    (task_root / "solution" / "solve.sh").write_text("#!/bin/sh\necho secret\n", encoding="utf-8")
+    (task_root / "tests" / "test.sh").write_text("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(upstream_repo), *args], check=True, capture_output=True)
+
+    _git("init", "-b", "main")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    _git("add", ".")
+    _git("commit", "-m", "add harbor task")
+
+    cache_dest = tmp_path / "cached-tb" / "demo-mips"
+    task = TaskSpec(
+        id="terminal_bench/demo-mips",
+        suite="terminal_bench",
+        description="Harbor v2 demo",
+        prompt="fallback prompt",
+        raw={
+            "task_dir": str(cache_dest),
+            "repo_url": str(upstream_repo),
+            "repo_ref": "main",
+            "repo_subdir": "demo-mips",
+            "auto_prepare": True,
+            "use_upstream_prompt": True,
+            "dockerfile": "environment/Dockerfile",
+            "workdir": "auto",
+            "tests_subdir": "tests",
+            "test_script": "test.sh",
+        },
+    )
+
+    adapter = TerminalBenchAdapter()
+    prepared = adapter.prepare(task, tmp_path / "runs" / "harbor-1", _make_profile())
+
+    # Sparse auto-fetch populated cache_dest cleanly
+    assert (cache_dest / "environment" / "Dockerfile").is_file()
+    assert (cache_dest / "tests" / "test.sh").is_file()
+
+    # Official Harbor instruction.md & WORKDIR were picked up automatically
+    assert "Official Harbor 2.0 prompt" in prepared.prompt
+    assert prepared.metadata["workdir"] == "/workspace"
+    assert prepared.metadata["dockerfile"] == "Dockerfile"
+    assert prepared.metadata["test_script"] == "test.sh"
+
+    # Build context contains ONLY `environment/` contents — zero `tests/` or `solution/` leakage!
+    build_ctx = Path(prepared.metadata["build_ctx"])
+    assert (build_ctx / "Dockerfile").is_file()
+    assert (build_ctx / "data.bin").is_file()
+    assert not (build_ctx / "tests").exists()
+    assert not (build_ctx / "solution").exists()
+
+    # Reward parsing & _finalize_grade honor Harbor reward.txt cleanly
+    assert _parse_reward_value("1\n") == 1.0
+    assert _parse_reward_value("0\n") == 0.0
+    assert _parse_reward_value("0.5") == 0.5
+    g_pass = adapter._finalize_grade(task, "docker", ["bash"], 1, "", "", True, [], reward_value=1.0)
+    assert g_pass.passed is True and g_pass.primary_score == 1.0 and g_pass.metrics["verifier_reward"] == 1.0
+    g_fail = adapter._finalize_grade(task, "docker", ["bash"], 0, "", "", True, [], reward_value=0.0)
+    assert g_fail.passed is False and g_fail.primary_score == 0.0

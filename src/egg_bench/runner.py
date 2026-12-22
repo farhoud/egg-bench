@@ -60,6 +60,17 @@ _QUESTION_PAUSE_PATTERNS = (
     re.compile(r"\bwhich (?:option|approach|one) (?:do you|would you|should)\b", re.IGNORECASE),
 )
 
+_PERMANENT_ERROR_PATTERNS = (
+    re.compile(r"\binvalid_request_error\b", re.IGNORECASE),
+    re.compile(r"\bno model called\b", re.IGNORECASE),
+    re.compile(r"\bunknown model\b", re.IGNORECASE),
+    re.compile(r"\bmodel\b[^\n]{0,80}\bnot found\b", re.IGNORECASE),
+    re.compile(r"\bauthentication_error\b|\binvalid[_\s-]*api[_\s-]*key\b", re.IGNORECASE),
+    re.compile(r"\bpermission_denied\b|\bunauthorized\b|\bforbidden\b", re.IGNORECASE),
+    re.compile(r"\bcontext_length_exceeded\b|\bmaximum context length\b", re.IGNORECASE),
+    re.compile(r"\b(?:http\s*)?(?:400|401|403|404)\b[^\n]{0,120}(?:invalid|bad request|not found|unauthorized|forbidden|no model)", re.IGNORECASE),
+)
+
 
 def resolve_effective_timeout(profile_timeout: int, task_timeout: int) -> int:
     """Combine profile and task wall-clock timeouts (`0` means unlimited)."""
@@ -330,17 +341,27 @@ def _extract_text_from_message(msg: object) -> str:
     return ""
 
 
+def is_permanent_api_error(error_text: str) -> bool:
+    """Return True for fatal 4xx/config errors (unknown model, bad auth, invalid request) that should never be retried."""
+    text = (error_text or "").strip()
+    if not text:
+        return False
+    return any(pat.search(text) for pat in _PERMANENT_ERROR_PATTERNS)
+
+
 def should_auto_continue(
     stop_reason: str | None,
     last_assistant_text: str,
     policy: str,
     used: int,
     max_continues: int,
+    error_message: str = "",
 ) -> tuple[bool, str, str]:
     """Decide whether an unattended RPC run should auto-continue after `agent_end`.
 
     Symmetric across all profiles: triggers only on transient API/network errors or
-    explicit user-confirmation questions (never leaks test/grading hints).
+    explicit user-confirmation questions (never leaks test/grading hints), and fails
+    fast on permanent HTTP 4xx errors (unknown model, invalid request, auth failure).
     """
     if (policy or "auto").strip().lower() != "auto":
         return False, "", ""
@@ -349,6 +370,9 @@ def should_auto_continue(
 
     sr = (stop_reason or "").strip().lower()
     if sr == "error":
+        combined_err = "\n".join(part for part in (error_message, last_assistant_text) if part)
+        if is_permanent_api_error(combined_err):
+            return False, "permanent_error", ""
         return (
             True,
             "transient_error",
@@ -477,6 +501,7 @@ def run_pi_headless(
     auto_continue_reasons: list[str] = []
     last_stop_reason: str | None = None
     last_assistant_text = ""
+    last_error_message = ""
 
     wall_limit = float(timeout_sec) if timeout_sec and timeout_sec > 0 else None
     idle_limit = float(idle_timeout_sec) if idle_timeout_sec and idle_timeout_sec > 0 else None
@@ -507,7 +532,7 @@ def run_pi_headless(
                     return False
 
         def _stream_output() -> None:
-            nonlocal ui_requests_handled, auto_continues_used, last_stop_reason, last_assistant_text, last_output_ts
+            nonlocal ui_requests_handled, auto_continues_used, last_stop_reason, last_assistant_text, last_error_message, last_output_ts
             assert proc.stdout is not None
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
@@ -547,6 +572,9 @@ def run_pi_headless(
                             sr = msg.get("stopReason")
                             if sr is not None:
                                 last_stop_reason = str(sr)
+                            err_msg = msg.get("errorMessage") or msg.get("error")
+                            if err_msg:
+                                last_error_message = str(err_msg)
                             txt = _extract_text_from_message(msg)
                             if txt:
                                 last_assistant_text = txt
@@ -558,12 +586,17 @@ def run_pi_headless(
                                 if isinstance(m, dict) and m.get("role") == "assistant":
                                     if m.get("stopReason") is not None:
                                         last_stop_reason = str(m.get("stopReason"))
+                                    err_msg = m.get("errorMessage") or m.get("error")
+                                    if err_msg:
+                                        last_error_message = str(err_msg)
                                     txt = _extract_text_from_message(m)
                                     if txt:
                                         last_assistant_text = txt
                                     break
                         if event.get("stopReason") is not None:
                             last_stop_reason = str(event.get("stopReason"))
+                        if event.get("errorMessage") or event.get("error"):
+                            last_error_message = str(event.get("errorMessage") or event.get("error"))
 
                         do_cont, reason, nudge = should_auto_continue(
                             last_stop_reason,
@@ -571,12 +604,19 @@ def run_pi_headless(
                             policy=user_input_policy,
                             used=auto_continues_used,
                             max_continues=max_auto_continues,
+                            error_message=last_error_message,
                         )
-                        if do_cont and _send_rpc({"type": "prompt", "message": nudge}):
-                            auto_continues_used += 1
-                            auto_continue_reasons.append(reason)
-                            last_stop_reason = None
-                            last_assistant_text = ""
+                        if do_cont:
+                            if reason == "transient_error":
+                                time.sleep(min(5.0, 0.5 * (auto_continues_used + 1)))
+                            if _send_rpc({"type": "prompt", "message": nudge}):
+                                auto_continues_used += 1
+                                auto_continue_reasons.append(reason)
+                                last_stop_reason = None
+                                last_assistant_text = ""
+                                last_error_message = ""
+                            else:
+                                agent_end_event.set()
                         else:
                             agent_end_event.set()
             except ValueError:

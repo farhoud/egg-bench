@@ -396,7 +396,7 @@ def load_profile(name_or_path: str, root: Path | None = None) -> AgentProfile:
     return AgentProfile(
         name=name,
         description=str(doc.get("description", "")).strip(),
-        model=str(doc.get("model", "qoherent/big-long-context")).strip(),
+        model=str(doc.get("model", "qoherent/big-moe")).strip(),
         thinking=str(doc.get("thinking", "high")).strip(),
         launch_mode=launch_mode,
         no_extensions=bool(doc.get("no_extensions", False)),

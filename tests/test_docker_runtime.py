@@ -71,7 +71,7 @@ def test_resolve_runtime_env_requires_reggiellm_key_for_qoherent_models(
     for k in ("QOHERENT_API_KEY", "REGGIELLM_API_KEY", "QOHERENT_BASE_URL"):
         monkeypatch.delenv(k, raising=False)
 
-    prof = AgentProfile(name="vanilla", description="test", model="qoherent/big-long-context", runtime="docker")
+    prof = AgentProfile(name="vanilla", description="test", model="qoherent/big-moe", runtime="docker")
 
     with pytest.raises(ValueError, match="Missing QOHERENT_API_KEY"):
         resolve_runtime_env(prof, root=tmp_path, require_key=True)

@@ -513,6 +513,68 @@ def _cmd_import_mle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prepare_tb(args: argparse.Namespace) -> int:
+    root = repo_root()
+    target = args.target.strip()
+    task = None
+    for candidate in (target, f"terminal_bench/{target}" if "/" not in target else ""):
+        if not candidate:
+            continue
+        try:
+            loaded = load_task(candidate, root=root)
+        except FileNotFoundError:
+            continue
+        if loaded.suite == "terminal_bench":
+            task = loaded
+            break
+        raise ValueError(f"Task '{loaded.id}' belongs to suite '{loaded.suite}', expected 'terminal_bench'")
+
+    slug = (
+        task.id.split("/", 1)[-1]
+        if task is not None and "/" in task.id
+        else (target.split("/", 1)[-1] if "/" in target else target)
+    )
+    repo_url = (
+        args.repo_url
+        or (str(task.raw.get("repo_url") or "").strip() if task is not None else "")
+        or "https://github.com/laude-institute/terminal-bench-2.git"
+    )
+    repo_ref = (
+        args.repo_ref
+        or (str(task.raw.get("repo_ref") or "").strip() if task is not None else "")
+        or "main"
+    )
+    repo_subdir = (
+        args.repo_subdir
+        or (str(task.raw.get("repo_subdir") or "").strip() if task is not None else "")
+        or slug
+    )
+    dest_dir = Path(args.dest_dir) if args.dest_dir else None
+    local_mirror = Path(args.local_mirror) if args.local_mirror else None
+    if local_mirror is None and task is not None and str(task.raw.get("local_mirror") or "").strip():
+        local_mirror = Path(str(task.raw["local_mirror"]))
+
+    prepared_dir = TerminalBenchAdapter.prepare_task_dir(
+        slug=slug,
+        repo_url=repo_url,
+        repo_subdir=repo_subdir,
+        repo_ref=repo_ref,
+        dest_dir=dest_dir,
+        local_mirror=local_mirror,
+        force=args.force,
+        root=root,
+    )
+    print(f"Prepared Terminal-Bench task ({slug}): {prepared_dir}")
+    if args.write_task:
+        written = TerminalBenchAdapter.import_task(
+            source_task_dir=prepared_dir,
+            tasks_root=root / "tasks",
+            task_id=f"terminal_bench/{slug}",
+        )
+        print(f"Wrote Terminal-Bench task YAML: {written}")
+    return 0
+
+
 def _cmd_prepare_mle(args: argparse.Namespace) -> int:
     root = repo_root()
     target = str(args.target).strip()
@@ -795,6 +857,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_mle.add_argument("--gold", type=float, default=None, help="Gold medal threshold")
     p_mle.add_argument("--out", default=None, help="Optional output YAML file path or directory")
     p_mle.set_defaults(func=_cmd_import_mle)
+
+    # prepare-tb
+    p_ptb = sub.add_parser(
+        "prepare-tb",
+        help="Sparse-fetch and cache a Terminal-Bench 2.0 / Harbor task directory into .cache/terminal-bench/<slug>",
+    )
+    p_ptb.add_argument(
+        "target",
+        help="Terminal-Bench task ID (e.g. terminal_bench/make-mips-interpreter), task YAML path, or upstream task slug",
+    )
+    p_ptb.add_argument(
+        "--repo-url",
+        default=None,
+        help="Upstream Terminal-Bench git repository URL (default: https://github.com/laude-institute/terminal-bench-2.git)",
+    )
+    p_ptb.add_argument("--repo-ref", default=None, help="Git branch/tag/commit ref (default: main)")
+    p_ptb.add_argument("--repo-subdir", default=None, help="Task subdirectory inside repo (default: task slug)")
+    p_ptb.add_argument("--local-mirror", default=None, help="Optional local clone of terminal-bench-2")
+    p_ptb.add_argument("--dest-dir", default=None, help="Optional destination cache directory")
+    p_ptb.add_argument("--force", action="store_true", help="Re-fetch even if cached task directory exists")
+    p_ptb.add_argument(
+        "--write-task",
+        action="store_true",
+        help="Also write/update tasks/terminal_bench/<slug>.yaml pointing to the cached directory",
+    )
+    p_ptb.set_defaults(func=_cmd_prepare_tb)
 
     # prepare-mle
     p_pmle = sub.add_parser(
