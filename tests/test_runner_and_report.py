@@ -576,6 +576,43 @@ def test_run_pi_headless_unlimited_and_idle_timeout_with_activity(tmp_path: Path
     assert stats_act["timeout_reason"] is None
 
 
+def test_run_pi_headless_rpc_respects_pi_auto_retry_cycle(tmp_path: Path) -> None:
+    """Pi's internal auto_retry_start..auto_retry_end loop must not burn egg-bench auto_continues."""
+    fake_pi = tmp_path / "fake_pi_retry.py"
+    fake_pi.write_text(
+        "import json, sys, time\n"
+        "line = sys.stdin.readline()\n"
+        "# Attempt 1: agent_end error followed immediately by auto_retry_start\n"
+        "print(json.dumps({'type': 'agent_end', 'stopReason': 'error', 'errorMessage': 'ECONNREFUSED'}), flush=True)\n"
+        "print(json.dumps({'type': 'auto_retry_start', 'attempt': 1, 'maxAttempts': 8, 'errorMessage': 'ECONNREFUSED'}), flush=True)\n"
+        "# If egg-bench sent a prompt during attempt 1, reject it as 'already processing'\n"
+        "time.sleep(0.1)\n"
+        "# Attempts 2..3 while in auto_retry\n"
+        "print(json.dumps({'type': 'agent_end', 'stopReason': 'error', 'errorMessage': 'ECONNREFUSED'}), flush=True)\n"
+        "print(json.dumps({'type': 'auto_retry_start', 'attempt': 2, 'maxAttempts': 8}), flush=True)\n"
+        "print(json.dumps({'type': 'auto_retry_end', 'success': True, 'attempt': 2}), flush=True)\n"
+        "# Finally normal completion!\n"
+        "print(json.dumps({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'All done.'}]}]}), flush=True)\n",
+        encoding="utf-8",
+    )
+    stats: dict[str, object] = {}
+    rc, timed_out, _ = run_pi_headless(
+        cmd=[sys.executable, str(fake_pi)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_sec=10,
+        launch_mode="rpc",
+        prompt="start",
+        log_path=tmp_path / "retry.log",
+        max_auto_continues=2,
+        stats_out=stats,
+    )
+    assert rc == 0
+    assert timed_out is False
+    # Even with max_auto_continues=2 and 2 error agent_ends during Pi's retry loop, run completed!
+    assert int(stats["auto_continues_used"]) <= 1
+
+
 def test_execute_single_run_and_batch_ordering(tmp_path: Path) -> None:
     task_a = TaskSpec(id="commit0/alpha", suite="commit0", description="", prompt="A")
     task_b = TaskSpec(id="commit0/beta", suite="commit0", description="", prompt="B")

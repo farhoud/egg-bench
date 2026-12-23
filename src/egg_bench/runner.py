@@ -502,6 +502,8 @@ def run_pi_headless(
     last_stop_reason: str | None = None
     last_assistant_text = ""
     last_error_message = ""
+    in_auto_retry = False
+    last_auto_continue_inflight = False
 
     wall_limit = float(timeout_sec) if timeout_sec and timeout_sec > 0 else None
     idle_limit = float(idle_timeout_sec) if idle_timeout_sec and idle_timeout_sec > 0 else None
@@ -532,7 +534,7 @@ def run_pi_headless(
                     return False
 
         def _stream_output() -> None:
-            nonlocal ui_requests_handled, auto_continues_used, last_stop_reason, last_assistant_text, last_error_message, last_output_ts
+            nonlocal ui_requests_handled, auto_continues_used, last_stop_reason, last_assistant_text, last_error_message, last_output_ts, in_auto_retry, last_auto_continue_inflight
             assert proc.stdout is not None
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
@@ -553,7 +555,53 @@ def run_pi_headless(
                         continue
 
                     etype = event.get("type")
-                    if etype == "extension_ui_request":
+                    if etype == "auto_retry_start":
+                        in_auto_retry = True
+                        err_msg = event.get("errorMessage") or event.get("error")
+                        if err_msg:
+                            last_error_message = str(err_msg)
+                    elif etype == "auto_retry_end":
+                        in_auto_retry = False
+                        if event.get("success") is True:
+                            last_stop_reason = None
+                            last_error_message = ""
+                        else:
+                            err_msg = event.get("finalError") or event.get("errorMessage") or event.get("error")
+                            if err_msg:
+                                last_error_message = str(err_msg)
+                            last_stop_reason = "error"
+                            do_cont, reason, nudge = should_auto_continue(
+                                last_stop_reason,
+                                last_assistant_text,
+                                policy=user_input_policy,
+                                used=auto_continues_used,
+                                max_continues=max_auto_continues,
+                                error_message=last_error_message,
+                            )
+                            if do_cont:
+                                time.sleep(min(5.0, 0.5 * (auto_continues_used + 1)))
+                                if _send_rpc({"type": "prompt", "message": nudge}):
+                                    auto_continues_used += 1
+                                    auto_continue_reasons.append(reason)
+                                    last_auto_continue_inflight = True
+                                    last_stop_reason = None
+                                    last_assistant_text = ""
+                                    last_error_message = ""
+                                else:
+                                    agent_end_event.set()
+                            else:
+                                agent_end_event.set()
+                    elif etype == "response":
+                        if event.get("command") == "prompt" and last_auto_continue_inflight:
+                            last_auto_continue_inflight = False
+                            err_txt = str(event.get("error") or "")
+                            if event.get("success") is False and "already processing" in err_txt.lower():
+                                # Pi had already entered its own retry/turn loop; do not burn an auto_continue slot.
+                                if auto_continues_used > 0:
+                                    auto_continues_used -= 1
+                                if auto_continue_reasons:
+                                    auto_continue_reasons.pop()
+                    elif etype == "extension_ui_request":
                         resp = handle_extension_ui_request(event, policy=user_input_policy)
                         if resp is not None:
                             if _send_rpc(resp):
@@ -598,6 +646,10 @@ def run_pi_headless(
                         if event.get("errorMessage") or event.get("error"):
                             last_error_message = str(event.get("errorMessage") or event.get("error"))
 
+                        if in_auto_retry:
+                            # Pi is actively running its internal retry backoff; wait for auto_retry_end.
+                            continue
+
                         do_cont, reason, nudge = should_auto_continue(
                             last_stop_reason,
                             last_assistant_text,
@@ -612,6 +664,7 @@ def run_pi_headless(
                             if _send_rpc({"type": "prompt", "message": nudge}):
                                 auto_continues_used += 1
                                 auto_continue_reasons.append(reason)
+                                last_auto_continue_inflight = True
                                 last_stop_reason = None
                                 last_assistant_text = ""
                                 last_error_message = ""
@@ -874,6 +927,8 @@ def execute_single_run(
             active_profile = _rewrite_host_profile_for_egg_mind_dir(active_profile, exported_dir)
         extra_ref_notes.append(f"egg_mind_ref={ref_str}@{egg_git_info.get('short_sha') or '?'}")
 
+    # Snapshot provenance at launch time (matching the Docker image / checkout actually run)
+    provenance = _collect_provenance(active_profile, egg_git_info=egg_git_info)
     prepared = adapter.prepare(task, run_dir, active_profile)
 
     try:
@@ -1003,7 +1058,6 @@ def execute_single_run(
             egg_mind_bin=active_profile.env.get("EGG_MIND_BIN"),
         )
         finished_at = datetime.now(timezone.utc).isoformat()
-        provenance = _collect_provenance(active_profile, egg_git_info=egg_git_info)
 
         result = RunResult(
             run_id=run_id,
