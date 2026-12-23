@@ -92,7 +92,7 @@ def test_all_shipped_profiles_load_and_validate() -> None:
     assert eggmind.worker_parallel is None
     assert eggmind.model_parallel == {
         "qoherent/big-moe": 1,
-        "qoherent/qwen3.8-flash-next": 2,
+        "qoherent/qwen3.8-flash-next": 3,
     }
     assert eggmind.subzero_yaml is not None
     assert "agents" in eggmind.subzero_yaml

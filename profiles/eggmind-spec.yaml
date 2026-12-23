@@ -19,7 +19,7 @@ max_auto_continues: 5
 worker_parallel: null
 model_parallel:
   qoherent/big-moe: 1
-  qoherent/qwen3.8-flash-next: 2
+  qoherent/qwen3.8-flash-next: 3
 extra_pi_args: []
 env:
   EGG_MIND_BIN: ${EGG_MIND_BIN}
